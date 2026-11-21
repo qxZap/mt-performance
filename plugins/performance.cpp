@@ -1048,8 +1048,22 @@ static int leanFlagsBench(int st) {
     return leanFlags;
 }
 
+// The memory watch (2026-11-15: "a memory leak on world join"): the object count and the process's working set, every
+// 10 s. A leak that grows with the objects is the game's own (something is never collected); one that grows without
+// them is native memory -- a texture, a mesh, a buffer.
+static void memoryWatch() {
+    static double last;
+    double now = GetTickCount64() / 1000.0;
+    if (now - last < 10) return;
+    last = now;
+    DWORD handles = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handles);
+    MT_LOG("memory: %d objects alive, %u handles open", api->num_objects(), handles);
+}
+
 static void tick(void*) {
     InterlockedExchange(&queued, 0);
+    memoryWatch();
     if (InterlockedExchange(&censusWanted, 0)) census();
     if (benchMode) {
         started = true;
@@ -1117,6 +1131,7 @@ static bool pcAlive() {
 
 static DWORD WINAPI leanThread(LPVOID) {
     for (;;) {
+        if (api->stopping()) return 0;   // the game is closing: this thread ends with it
         if (leanWorld && api->game_thread_ready()) leanScan();
         Sleep(5000);
     }
@@ -1135,6 +1150,7 @@ static DWORD WINAPI run(LPVOID) {
     bool down = false;
     DWORD findAt = 0;
     for (;;) {
+        if (api->stopping()) return 0;   // the game is closing: this thread ends with it
         DWORD now = GetTickCount();
         if (now - findAt >= 3000 && api->game_thread_ready() && !pcAlive()) { pc = findPc(); findAt = now; }
         bool k = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F1 + hotkey - 1) & 0x8000);
