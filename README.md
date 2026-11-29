@@ -7,28 +7,32 @@ about 20 components: wheels, mirrors and their scene captures, engine, gearbox, 
 game thread sat at ~100% while the GPU idled at 35%. Graphics settings cannot help there. This plugin cuts the work
 the player never sees.
 
-## What it does (each switch in `plugins\performance.ini`, 1 on / 0 off)
+## What it does (each switch in `plugins\performance.ini`, 1 on / 0 off; defaults shown)
 
-| switch | what | measured on Jeju |
-|---|---|---|
-| `LeanWorld` | master for everything below | +12..+32% all together |
-| `Mirrors` | mirror cameras off on cars nobody drives | +12% |
-| `ParkedEngines` | engine and gearbox paused on parked cars (no driver, under 0.5 m/s) | part of +14..18% |
-| `ParkedWheels` | parked cars' wheels off beyond `ParkedWheelsMeters` (150); 2 = all parked; `WheelsSinkCm` guard | +5.5% |
-| `ParkedCars` | parked cars' own update off | +5.9% |
-| `FarCarsAsleep` | parked cars over `FarMeters` (1000) fully asleep | +5.5% |
-| `FarLogic` | anything else that ticks, over `FarLogicMeters` (300), at 2 updates a second | +9..+18% |
-| `SlowWidgets` / `SlowMarkers` | world widgets 4/s, markers and spawners 1/s | +6.5% / +4.3% |
-| `DespawnTimers` | despawn timers once a second | |
-| `GCSeconds` | garbage collection every 600 s instead of every minute: the 200-400 ms hitches every 1-2 min go away | 4 frames over 100 ms in 17 min, against 9-20 per 5 min |
+City fps on Jeju over the fortnight of work (same save, same spot): 36-50 -> ~96-100.
 
-The cars you and other players drive are never touched. Ctrl+F7 switches it all off and on and logs the fps of each
+| switch | default | what | measured on Jeju |
+|---|---|---|---|
+| `LeanWorld` | 1 | master for the world savings below | |
+| `Mirrors` | 1 | mirror cameras off on cars nobody drives | +12% |
+| `OwnMirrors` / `OwnMirrorsHz` | 1 / 30 | your own car's mirror cameras at 30 Hz | |
+| `FarLogic` / `FarLogicMeters` | 1 / 300 | anything else that ticks, beyond 300 m, at 2 updates a second | +9..+18% |
+| `SlowWidgets` / `SlowMarkers` | 1 / 1 | world widgets 4/s, markers and spawners 1/s | +6.5% / +4.3% |
+| `SlowCarMods` | 1 | per-car mod Blueprints (e.g. AusV's turbo tuner) every 5 s on cars no player is in | 59 -> 75 fps with AusV Tuning |
+| `DespawnTimers` | 1 | despawn timers once a second | |
+| `GCSeconds` | 600 | garbage collection every 600 s instead of every minute: no more 200-400 ms hitches every 1-2 min | |
+| `MinimapRoadCull` | 1 | the minimap stops drawing the roads outside its view (it drew all 632 every frame) | +7.5% |
+| `MinimapNodeSkip` | 1 | skips the minimap's 36k-node road-graph walk when it would draw nothing | +3-4% |
+| `MinimapHalfRate` | 1 | the minimap's map icons update every other frame | +1.8% |
+| `EngineParallel` | 1 | the engine's own batched ticks and parallel animation update | +2-4% |
+| `ParkedEngines` / `ParkedWheels` / `ParkedCars` / `FarCarsAsleep` | 0 | pause parts of parked cars | +5..+18% each, but off: a car woken from it could misbehave |
+| `AutoCensus` / `Symbols` | 0 | developer logs (object census every 5 min, symbol dump) | |
+
+The cars you and other players drive are never touched, and parked cars are no longer paused by default. Ctrl+F7 switches it all off and on and logs the fps of each
 state, as an A/B test.
 
-What did not help, so you don't have to try it: graphics settings, network traffic, moving AI traffic, splitting the
-map's cells, tick batching (a crash risk too).
-
-Known: a parked car with its wheels off can look slightly sunk; that is what `ParkedWheelsMeters` keeps out of sight.
+What did not help, so you don't have to try it: graphics settings (the game thread is the limit), network traffic,
+moving AI traffic, splitting the map's cells, Slate invalidation, most tick-manager cvars.
 
 ## Install
 

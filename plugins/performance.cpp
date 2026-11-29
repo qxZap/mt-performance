@@ -12,7 +12,8 @@
 // Governor (0 = screen percentage only), Hotkey. Every CPU saving below is its own switch (1 on, 0 off):
 //   Lighting (+GI), Physics, GCSeconds (0 = the game's own), LeanWorld (master for the rest), Mirrors, ParkedEngines,
 //   DespawnTimers, ParkedWheels (0 / 1 beyond ParkedWheelsMeters / 2 all; WheelsSinkCm), ParkedCars, FarCarsAsleep
-//   (FarMeters), SlowWidgets, SlowMarkers, FarLogic (FarLogicMeters).
+//   (FarMeters), SlowWidgets, SlowMarkers, FarLogic (FarLogicMeters), SlowCarMods, NearUnseenCars (UnseenNearMeters), AnimDistance,
+//   OwnMirrors (OwnMirrorsHz).
 //
 // Lean lighting ([Performance] Lighting, 1 by default): Motor Town turns Lumen on at every GI quality, Low included
 // (its DefaultScalability sets r.Lumen.DiffuseIndirect.Allow=1 at GI 0 and 1), and with Nanite off its shadows are
@@ -38,14 +39,26 @@
 #include <string>
 #include <vector>
 #include "../include/mt_plugin.hpp"
+#include "perf_navcull.hpp"
+#include "perf_navskip.hpp"
+#include "perf_minitick.hpp"
+static bool miniHalfOn = true;  // [Performance] MinimapHalfRate (perf_minitick.hpp, 2026-11-29)
+static bool navSkipOn = true;   // [Performance] MinimapNodeSkip (perf_navskip.hpp, 2026-11-28)
+static bool navCullOn = true;   // [Performance] MinimapRoadCull (perf_navcull.hpp, 2026-11-28)
 
 using namespace mt;
 
 static const wchar_t* INI = L"performance.ini";
 static double target;
-static int hotkey;
+static int hotkey;  // a virtual-key code; Ctrl+<it> switches lean world off/on
+static std::string hotkeyName;
 static uintptr_t ksl, fExec, fRead, statics, fTime;
 static volatile uintptr_t pc;
+// A dedicated server has no player controller while nobody is on it: there `pc` is the GameState (a world context
+// for the engine calls) and pcIsCtl is false, so nothing reads a pawn off it. Lean world then runs only its
+// position-free savings: parked cars (no controller, standing still) with their engine/gearbox/actor tick off.
+static volatile bool pcIsCtl = true;
+static bool dedicated;
 static volatile LONG queued, toggle;
 
 // ---- console variables ----
@@ -111,14 +124,17 @@ static bool on = true, started;
 // the fps it buys is that group's cost. Ticks are put back exactly as they were (only the ones this switched off).
 // LEAN_ACTOR: a parked car's own (actor) tick off, any distance. LEAN_FAR: a parked car over FarMeters from the player
 // with every tick it has off. Both wake the car the moment it moves or gets a driver, like the wheels.
-enum { LEAN_WHEELS = 1, LEAN_ACTOR = 2, LEAN_FAR = 4 };
+// 2026-11-24: LEAN_UNSEEN moving cars nobody sees at 10/s, LEAN_ANIM pedestrians' animation by distance, LEAN_OWNMIR the
+// player's own mirror captures at OwnMirrorsHz.
+enum { LEAN_WHEELS = 1, LEAN_ACTOR = 2, LEAN_FAR = 4, LEAN_UNSEEN = 8, LEAN_ANIM = 16, LEAN_OWNMIR = 32 };
 static int leanFlags, unstableCars;
 static bool leanPaused;   // the bench's "lean world OFF" state
 static void leanRestore();
 // slow > 0: the ticksOff classes tick every `slow` seconds instead of being switched off
 // special: 1 = static meshes over 1.5 km hidden (what streaming those cells out would give), 2 = everything that is
 // not a car and ticks, over 300 m, at 2 per second
-struct BState { const char* name; std::vector<Step> set; std::vector<const char*> ticksOff; int lean = 0; float slow = 0; int special = 0; };
+// without: LEAN_ flags forced off in this state (the baseline of an A/B of a saving that is on by default)
+struct BState { const char* name; std::vector<Step> set; std::vector<const char*> ticksOff; int lean = 0; float slow = 0; int special = 0; int without = 0; };
 static int leanFlagsBench(int st);
 static std::vector<BState> bStates;
 struct BWin { int st, len, skip; };
@@ -184,7 +200,7 @@ static bool locOf(uintptr_t a, double out[3]) {
 static bool playerLoc(double out[3]) {
     static int oPawnB = -2;
     if (oPawnB == -2) { uintptr_t c = api->find_object("Class", "Controller", "/Script/Engine"); oPawnB = c ? off(c, "Pawn") : -1; }
-    uintptr_t pawn = pc && oPawnB >= 0 ? get<uintptr_t>(pc + oPawnB) : 0;
+    uintptr_t pawn = pc && pcIsCtl && oPawnB >= 0 ? get<uintptr_t>(pc + oPawnB) : 0;
     return pawn && locOf(pawn, out);
 }
 static void setHidden(uintptr_t a, bool h) {
@@ -266,7 +282,7 @@ static void benchSpecial(int which) {
     }
     int cars = 0; for (auto& [k, v] : farAI) cars += v;
     if (which == 3) MT_LOG("bench: %d ticks of %d far AI-driven cars slowed to 10/s", n, cars);
-    else MT_LOG("bench: %d %s", n, which == 1 ? "static meshes over 1.5 km hidden" : "far non-car ticks slowed to 2/s");
+    else MT_LOG("bench: %d %s", n, which == 1 ? "static meshes over 1.5 km hidden" : "far non-car ticks slowed");
 }
 static void ticksBack() {
     int n = 0;
@@ -377,15 +393,18 @@ static void benchStart() {
     // round 7 (2026-11-10, Jeju): the profiler puts ~60% of the game thread in engine core code; the suspect is moving
     // traffic (hundreds of attached parts per car moved every frame). Far AI cars slowed; then traffic at 25% as one long
     // block (it thins out over minutes), and both.
+    // 2026-11-24: A/B of the three newer savings, each against the lean world without them (state 0), then all three.
+    const int all3 = LEAN_UNSEEN | LEAN_ANIM | LEAN_OWNMIR;
     bStates = {
-        {"game's own (lean world on)", {}, {}},
-        {"far AI traffic 10/s", {}, {}, 0, 0, 3},
-        {"traffic 25%", {{L"mh.trafficMultiplier", 0.25f}, {L"mh.aiVehicleSpawnMultiplier", 0.25f}}, {}},
-        {"traffic 25% + far AI 10/s", {{L"mh.trafficMultiplier", 0.25f}, {L"mh.aiVehicleSpawnMultiplier", 0.25f}}, {}, 0, 0, 3},
+        {"lean world, new 3 off", {}, {}, 0, 0, 0, all3},
+        {"near unseen cars 10/s", {}, {}, LEAN_UNSEEN, 0, 0, all3 & ~LEAN_UNSEEN},
+        {"animation by distance", {}, {}, LEAN_ANIM, 0, 0, all3 & ~LEAN_ANIM},
+        {"own mirrors at half rate", {}, {}, LEAN_OWNMIR, 0, 0, all3 & ~LEAN_OWNMIR},
+        {"all three", {}, {}, all3, 0, 0, 0},
     };
     bSeq.clear(); bRes.clear();
-    for (int r = 0; r < 4; r++) { bSeq.push_back({0, 20, 6}); bSeq.push_back({1, 20, 6}); }
-    bSeq.push_back({0, 60, 10}); bSeq.push_back({2, 150, 60}); bSeq.push_back({3, 60, 10}); bSeq.push_back({0, 90, 40});
+    for (int r = 0; r < 2; r++) for (int st = 1; st <= 4; st++) { bSeq.push_back({0, 25, 8}); bSeq.push_back({st, 25, 8}); }
+    bSeq.push_back({0, 25, 8});
     int total = 0;
     for (auto& w : bSeq) total += w.len;
     bench = true; bPos = 0; bAt = secCount; bSum = 0; bN = 0;
@@ -512,7 +531,67 @@ static double meanLast(bool state) {
 static bool benchMode;
 static void census();
 static void dumpSymbols();
+static bool autoCensus = false, symbolsWanted = false;   // [Performance] AutoCensus / Symbols (11-29)
+static std::wstring symbolsPath() {   // plugins\logs\Performance\symbols.txt next to the game's exe
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring dir(path);
+    return dir.substr(0, dir.rfind(L'\\')) + L"\\plugins\\logs\\Performance\\symbols.txt";
+}
 static volatile LONG leanCars;  // vehicles the last lean scan found: "in a world" for the bench
+// ---- cvar bench ([Performance] CvarBench="name=value;name=value"; 2026-11-25) ----
+// 40 s into a world: baseline, then each variable at its value, alternating, 25 s windows (the first 5 s of each
+// thrown away), two rounds; every original is put back after its window and at the end. Logs each window and the
+// median change per variable against the baselines either side. Console variables only (live), nothing saved.
+// StartCvars ([Performance] StartCvars="name=value;name=value", 2026-11-28): set once, 5 s into a world, for the whole
+// session -- an A/B of variables together (the bench switches one at a time). Saved\Config Engine.ini is read-only here.
+static std::vector<std::pair<std::wstring, float>> startCvars;
+// EngineParallel ([Performance] EngineParallel, 1; 2026-11-28): tick.AllowBatchedTicks (runs ticks of one kind as a
+// batch: less of the per-tick DoTask overhead) and a.ForceParallelAnimUpdate (characters' animation update on worker
+// threads). Both 0 in this build. A/B a session each, 4 pairs at the city save: +2.0 / +1.2 / +4.5 / +3.0 fps; a 20-min
+// soak with them on: 98.3 fps mean, no crash. Off: the engine's defaults are left alone.
+static bool engineParallel = true;
+struct CvItem { std::wstring key; float v, orig; std::vector<double> gain; };
+static std::vector<CvItem> cvItems;
+static int cvPos = -1, cvSec = 0, cvRounds = 2;
+static double cvSum = 0, cvLastBase = 0; static int cvN = 0;
+static void cvarBenchSecond(double fps, int inWorld) {
+    if (cvItems.empty() || cvPos == -2) return;
+    if (cvPos == -1) {
+        if (inWorld < 40) return;
+        for (auto& it : cvItems) it.orig = readCvar(it.key.c_str());
+        MT_LOG("CVAR BENCH START: %zu variables x %d rounds, 25 s windows", cvItems.size(), cvRounds);
+        cvPos = 0; cvSec = 0; cvSum = 0; cvN = 0;
+    }
+    int n = (int)cvItems.size(), total = cvRounds * n * 2;
+    bool isVar = cvPos % 2 == 1;
+    CvItem* it = isVar ? &cvItems[(cvPos / 2) % n] : nullptr;
+    if (cvSec == 0 && it) {
+        wchar_t c[160]; swprintf(c, 160, L"%ls %g", it->key.c_str(), it->v); exec(c);
+        float got = readCvar(it->key.c_str());
+        if (fabsf(got - it->v) > 1e-3f * (1 + fabsf(it->v))) MT_LOG("cvar bench %ls: set %g, reads %g (DOES NOT TAKE)", it->key.c_str(), it->v, got);
+    }
+    if (++cvSec > 5) { cvSum += fps; cvN++; }
+    if (cvSec < 25) return;
+    double mean = cvN ? cvSum / cvN : 0;
+    MT_LOG("cvar bench %2d/%d %-56ls %6.1f fps", cvPos + 1, total, it ? it->key.c_str() : L"baseline", mean);
+    if (it) {
+        wchar_t c[160]; swprintf(c, 160, L"%ls %g", it->key.c_str(), it->orig); exec(c);
+        it->gain.push_back(cvLastBase > 0 ? mean / cvLastBase - 1 : 0);  // against the baseline just before
+    } else cvLastBase = mean;
+    cvPos++; cvSec = 0; cvSum = 0; cvN = 0;
+    if (cvPos >= total) {
+        MT_LOG("CVAR BENCH DONE");
+        for (auto& x : cvItems) {
+            std::vector<double> g = x.gain; std::sort(g.begin(), g.end());
+            std::string each; for (double v : x.gain) { char b[16]; sprintf_s(b, " %+.0f%%", 100 * v); each += b; }
+            MT_LOG("  %-56ls %g (was %g)  median %+5.1f%%  (each:%s)", x.key.c_str(), x.v, x.orig, g.empty() ? 0 : 100 * g[g.size() / 2], each.c_str());
+            wchar_t c[160]; swprintf(c, 160, L"%ls %g", x.key.c_str(), x.orig); exec(c);
+        }
+        cvPos = -2;
+    }
+}
+
 static void second(double fps) {
     hist[secCount % 10] = {fps, on};
     secCount++;
@@ -527,13 +606,28 @@ static void second(double fps) {
         oPawn = cCtl ? off(cCtl, "Pawn") : -1;
     }
     uintptr_t me = pc;
-    bool world = me && oPawn >= 0 && get<uintptr_t>(me + oPawn) && leanCars >= 1;
+    bool world = (me && pcIsCtl && oPawn >= 0 && get<uintptr_t>(me + oPawn) && leanCars >= 1) || (dedicated && me && leanCars >= 1);
     inWorld = world ? inWorld + 1 : 0;
+    if (!benchMode) cvarBenchSecond(fps, inWorld);
+    if (navCullOn && inWorld > 0 && inWorld % 60 == 0) navcull::report();
+    static bool startDone;
+    if (!startDone && inWorld >= 5 && (!startCvars.empty() || engineParallel)) {
+        startDone = true;
+        if (engineParallel)   // [Performance] EngineParallel (2026-11-28): the engine's own batching / parallel anim
+            for (const wchar_t* c : {L"tick.AllowBatchedTicks 1", L"a.ForceParallelAnimUpdate 1"}) exec(c);
+        if (engineParallel) MT_LOG("engine parallel: tick.AllowBatchedTicks %g, a.ForceParallelAnimUpdate %g", readCvar(L"tick.AllowBatchedTicks"), readCvar(L"a.ForceParallelAnimUpdate"));
+        for (auto& [k, v] : startCvars) {
+            wchar_t c[160]; swprintf(c, 160, L"%ls %g", k.c_str(), v); exec(c);
+            MT_LOG("start cvar %ls = %g (reads %g)", k.c_str(), v, readCvar(k.c_str()));
+        }
+    }
     // a census of what is left, 60 s into a world and every 5 min after (not while the bench switches lean off)
-    // only with logging on: with it off there is nowhere to write them, and a census is a ~70 ms frame
-    if (loggingOn() && inWorld >= 60 && inWorld % 300 == 60 && !(bench && bSeq[bPos].st > 0)) census();
+    // only with logging on: with it off there is nowhere to write them, and a census is a ~70 ms frame. 11-29: and only
+    // with [Performance] AutoCensus=1 -- with logging on it froze the game 53-63 ms every 5 min (Ctrl+F6 still runs one)
+    if (autoCensus && loggingOn() && inWorld >= 60 && inWorld % 300 == 60 && !(bench && bSeq[bPos].st > 0)) census();
     static bool symbolsDone;
-    if (loggingOn() && inWorld == 30 && !symbolsDone) { symbolsDone = true; dumpSymbols(); }
+    // 11-29: a 30 ms frame; the names only change with the exe, so only when the file is missing or [Performance] Symbols=1
+    if (loggingOn() && inWorld == 30 && !symbolsDone) { symbolsDone = true; if (symbolsWanted) dumpSymbols(); }
     if (benchMode) {
         // starts itself (the user: no key to remember), 20 s after entering a world -- traffic or not -- in every
         // world joined: leaving one re-arms it, and stops a bench still running there
@@ -613,11 +707,7 @@ static void dumpSymbols() {
             name_[a] = b;
         }
     }
-    wchar_t path[MAX_PATH];
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    std::wstring dir(path);
-    dir = dir.substr(0, dir.rfind(L'\\')) + L"\\plugins\\logs\\Performance\\symbols.txt";
-    FILE* f = _wfopen(dir.c_str(), L"w");
+    FILE* f = _wfopen(symbolsPath().c_str(), L"w");
     if (!f) { MT_LOG("symbols: could not write the file"); return; }
     for (auto& [a, nm] : name_) fprintf(f, "%llx %s\n", (unsigned long long)(a - base), nm.c_str());
     fclose(f);
@@ -682,14 +772,34 @@ static void census() {
 // Wheels are left alone: they hold the car on its springs. What this turned off goes back on when the car gets a
 // driver, and all of it when Ctrl+<Hotkey> switches the plugin off -- only what this itself turned off.
 // The object scan runs on the plugin thread every 5 s; the game thread only flips what changed, once a second.
-enum { K_NONE, K_VEH, K_MIRROR, K_ENGINE, K_DESPAWN, K_WHEEL, K_WIDGET, K_MARKER, K_OTHER, K_FARACTOR };  // K_OTHER: any other component of a car
+enum { K_NONE, K_VEH, K_MIRROR, K_ENGINE, K_DESPAWN, K_WHEEL, K_WIDGET, K_MARKER, K_OTHER, K_FARACTOR, K_SKEL, K_CARMOD };  // K_OTHER: any other component of a car
 // Slowed, not switched off (bench round 3, 2026-11-10): 3D widgets 4 times a second (+6.5%), map markers and spawners
 // once a second (+4.3%), except on a player's own vehicle or character. [Performance] SlowWidgets, SlowMarkers.
 struct LSlow { uintptr_t o; int idx; bool actor; uint8_t kind; uintptr_t owner; };
 static std::vector<LSlow> leanSlowList;
-struct Slowed { int idx; bool actor; float iv; bool byDist = false; };  // byDist: far logic, given back when near
+struct Slowed { int idx; bool actor; float iv; bool byDist = false; float cur = 0; unsigned stamp = 0; char why = 0; };  // stamp/why: an AnimDistance marker (iv < 0) is good for one 8 s epoch; why 1 = tick off, 2 = already slower  // byDist: far logic, given back when near
 static std::unordered_map<uintptr_t, Slowed> leanSlowed;
-static bool slowWidgets = true, slowMarkers = true;
+static bool slowWidgets = true, slowMarkers = true, slowCarMods = true;
+static float carModsIv = 5.0f;   // [Performance] SlowCarModsSeconds (A/B 11-26: 0.5 s 70.5 fps, 5 s 75.1, pak off 76.7)
+// Car mods' per-car actors ([Performance] SlowCarMods, 2026-11-26): AusV Tuning puts one BP_Firebird_ECUTuner on every car
+// in the world (~360) and its tick runs ten Blueprint functions a frame with no early-out; switching the pak off gave
+// 59 -> 76 fps. On a car no player is in (no PlayerController, no PlayerState) it ticks every 5 s; a player's
+// own and a remote player's car keep every frame. Its car is read each pass (VehicleRef, else Owner).
+static const char* const kCarMods[] = {"BP_AusV_RoadTurboTuner_C", "BP_Firebird_ECUTuner_C"};
+// Three more savings (2026-11-24), each its own switch:
+//   NearUnseenCars (UnseenNearMeters 60): a moving car that is not a player's (no PlayerController, no PlayerState: a remote
+//     player's car has one), over that far from the player, within FarMeters and not rendered for a second
+//     (Actor.WasRecentlyRendered) has its tick, and every component's, at 10/s; back the moment it is seen or comes near.
+//   AnimDistance: a character's skeletal meshes tick by distance: <30 m as they are, <100 m 20/s, <300 m 5/s, beyond 2/s.
+//     Never a player's character.
+//   OwnMirrors (OwnMirrorsHz 30): the player's own mirror captures (SceneCaptureComponent2D, as Mirrors finds them) tick
+//     at that rate; a capture-every-frame component captures from its tick, so this is the capture rate.
+static bool unseenOn = true, animOn = true, ownMirOn = true;
+static float nearCm = 6000, ownMirIv = 1.0f / 30;
+static std::unordered_map<uintptr_t, struct Slowed> leanUnseen;   // iv < 0: looked at, not ours to restore
+static std::unordered_map<uintptr_t, int> unseenCars;             // car -> object index
+static std::unordered_map<uintptr_t, struct Slowed> leanAnimS;    // cur = interval wanted now
+static std::unordered_map<uintptr_t, int> ownMirs;  // the captures this slowed (a count kept by hand went to -2: a leanSlowed entry is not always ours)
 // Far logic ([Performance] FarLogic, 1; FarLogicMeters, 300): anything that is not a car and ticks, more than that far
 // from the player, ticks twice a second (bench round 6, 2026-11-10: +9..+18% every round). Not touched: cars (their own
 // rules above), AI controllers and their components (a controller stands where it spawned, not with its car), the
@@ -697,6 +807,7 @@ static bool slowWidgets = true, slowMarkers = true;
 // time, water or ocean. The first passes log which classes were slowed.
 struct LFar { uintptr_t o; int idx; bool actor; uintptr_t owner; int ownerIdx; };
 static std::vector<LFar> leanFarList;
+static std::vector<LFar> leanAnimList;   // a character's skeletal meshes (AnimDistance)
 static bool farLogic = true;
 // FTickFunction.bCanEverTick, as the census reads it: a static mesh actor never ticks and is left out of the list
 static bool canEverTick(uintptr_t o, bool actor) {
@@ -750,6 +861,10 @@ static void leanScan() {
     static uintptr_t cDes = api->find_object("Class", "MTWorldVehicleDespawnComponent", "/Script/MotorTown");
     static uintptr_t cWhl = api->find_object("Class", "MHWheelComponent", "/Script/MotorTown");
     static uintptr_t cWid = api->find_object("Class", "WidgetComponent", "/Script/UMG");
+    static uintptr_t cSkel = api->find_object("Class", "SkeletalMeshComponent", "/Script/Engine");
+    static uintptr_t cChar = api->find_object("Class", "Character", "/Script/Engine");
+    static bool toldSkel;
+    if (animOn && (!cSkel || !cChar) && !toldSkel) { toldSkel = true; MT_LOG("lean world: SkeletalMeshComponent/Character not found -- AnimDistance skipped"); }
     if (!cVehL || !tickFnsReady()) return;
     static std::unordered_map<uintptr_t, uint8_t> kind;
     static int scans;
@@ -763,10 +878,15 @@ static void leanScan() {
         else if ((cEng && api->is_a(c, cEng)) || (cBox && api->is_a(c, cBox))) r = K_ENGINE;
         else if (cDes && api->is_a(c, cDes)) r = K_DESPAWN;
         else if (cWhl && api->is_a(c, cWhl)) r = K_WHEEL;
+        else if (animOn && cSkel && cChar && api->is_a(c, cSkel)) r = K_SKEL;
         else if (slowWidgets && cWid && api->is_a(c, cWid)) r = K_WIDGET;
         else if (slowMarkers) {
             std::string n = objName(c);
             for (const char* m : kMarkers) if (n == m) { r = K_MARKER; break; }
+        }
+        if (r == K_NONE && slowCarMods) {
+            std::string n = objName(c);
+            for (const char* m : kCarMods) if (n == m) { r = K_CARMOD; break; }
         }
         if (r == K_NONE && cCompT && api->is_a(c, cCompT)) r = K_OTHER;
         if (r == K_NONE && farLogic && api->is_a(c, cActorT)) {
@@ -785,7 +905,7 @@ static void leanScan() {
     std::vector<LVeh> out;
     std::vector<std::pair<uintptr_t, LComp>> comps;
     std::vector<LSlow> slow;
-    std::vector<LFar> farList;
+    std::vector<LFar> farList, animList;
     std::unordered_map<uintptr_t, int> farAt;
     for (int i = 0, n = api->num_objects(); i < n; i++) {
         uintptr_t o = api->object(i);
@@ -794,12 +914,33 @@ static void leanScan() {
         if (k == K_VEH) { at[o] = out.size(); out.push_back({o, i, {}}); }
         else if (k == K_WIDGET) slow.push_back({o, i, false, k, outerOf(o)});
         else if (k == K_MARKER) slow.push_back({o, i, true, k, o});
+        else if (k == K_CARMOD) slow.push_back({o, i, true, k, 0});   // owner: read each pass
         else if (k == K_FARACTOR) { farAt[o] = i; if (canEverTick(o, true)) farList.push_back({o, i, true, o, i}); }
         else if (k != K_NONE) comps.push_back({outerOf(o), {o, i, k}});
     }
+    static int toldOrphans;
+    int mirOn = 0, mirOrphan = 0;
     for (auto& [owner, c] : comps) {
+        if (c.kind == K_MIRROR) {  // 2026-11-24: 1107 of 1128 captures were still ticking: they are not always the vehicle's own components
+            uintptr_t p = owner;
+            for (int h = 0; h < 4 && p && !at.count(p); h++) p = outerOf(p);
+            if (p && at.count(p)) { owner = p; mirOn++; }
+            else {
+                mirOrphan++;
+                if (toldOrphans < 6) {
+                    toldOrphans++;
+                    std::string chain = objName(classOf(c.o));
+                    for (uintptr_t q = owner; q && chain.size() < 300; q = outerOf(q)) chain += " <- " + objName(classOf(q)) + "(" + objName(q) + ")";
+                    MT_LOG("lean world: mirror component with no vehicle above it: %s", chain.c_str());
+                }
+            }
+        }
         auto v = at.find(owner);
-        if (v != at.end()) { out[v->second].comps.push_back(c); continue; }
+        if (v != at.end()) { if (c.kind == K_SKEL) c.kind = K_OTHER; out[v->second].comps.push_back(c); continue; }
+        if (c.kind == K_SKEL) {  // a character's mesh: AnimDistance owns its interval (far logic leaves it alone)
+            if (owner && api->is_a(classOf(owner), cChar)) animList.push_back({c.o, c.idx, false, owner, get<int>(owner + L().obj_index, -1)});
+            continue;
+        }
         auto f = farAt.find(owner);
         if (f != farAt.end() && c.kind == K_OTHER && canEverTick(c.o, false)) farList.push_back({c.o, c.idx, false, owner, f->second});
     }
@@ -807,7 +948,10 @@ static void leanScan() {
     leanVehs.swap(out);
     leanSlowList.swap(slow);
     leanFarList.swap(farList);
+    leanAnimList.swap(animList);
     leanCars = (LONG)leanVehs.size();
+    static int toldMir;
+    if (toldMir++ < 3) MT_LOG("lean world: mirror components: %d on a vehicle, %d with none above them", mirOn, mirOrphan);
 }
 static bool alive(uintptr_t o, int idx) { return api->object(idx) == o; }
 static void setInterval(uintptr_t o, float v) {
@@ -834,6 +978,24 @@ static void leanRestore() {
         for (auto& [o, w] : leanSlowed)
             if (alive(o, w.idx)) { setTickInterval(o, w.actor, w.iv); n++; }
     leanSlowed.clear();
+    int animWasOn = 0, animNowOn = 0, animFixed = 0, unseenWasOn = 0, unseenNowOn = 0, unseenFixed = 0;
+    if (intervalFnsReady()) {
+        for (auto* m : {&leanUnseen, &leanAnimS})
+            for (auto& [o, w] : *m)
+                if (w.iv >= 0 && alive(o, w.idx)) {
+                    bool wasOn = tickOn(o, w.actor);
+                    setTickInterval(o, w.actor, w.iv); n++;
+                    // 2026-11-24: after a Ctrl+F7 ~300 character meshes read "tick off". Only tick-on ones are ever slowed, so one
+                    // that is off after the interval goes back is put on again, and the counts are logged.
+                    bool isOn = tickOn(o, w.actor);
+                    (m == &leanAnimS ? animWasOn : unseenWasOn) += wasOn;
+                    (m == &leanAnimS ? animNowOn : unseenNowOn) += isOn;
+                    if (!isOn) { setTick(o, w.actor, true); (m == &leanAnimS ? animFixed : unseenFixed)++; }
+                }
+    }
+    if (animWasOn + animNowOn + animFixed + unseenWasOn + unseenNowOn + unseenFixed)
+        MT_LOG("lean world off: restored meshes tick on %d before / %d after the interval went back, %d turned on again; unseen cars' ticks %d / %d, %d turned on again", animWasOn, animNowOn, animFixed, unseenWasOn, unseenNowOn, unseenFixed);
+    leanUnseen.clear(); leanAnimS.clear(); unseenCars.clear(); ownMirs.clear();
     for (auto& [k, w] : vwatch) w.frozen = false;  // their wheels are back on; a stale z0 would read as "sank"
     MT_LOG("lean world off: %d put back", n);
 }
@@ -853,7 +1015,8 @@ static void leanPass() {
         if (fRoot) oRootRet = off(fRoot, "ReturnValue");
     }
     std::lock_guard<std::mutex> g(leanLock);
-    int offNow = 0, onNow = 0, slowed = 0, cars = 0;
+    int offNow = 0, onNow = 0, slowed = 0, cars = 0, mirN = 0;
+    static uintptr_t cCapP = api->find_object("Class", "SceneCaptureComponent2D", "/Script/Engine");
     double me[3] = {0, 0, 0};
     bool haveMe = false;
     if (((leanFlags & LEAN_FAR) || ((leanFlags & LEAN_WHEELS) && wheelsScope == 1)) && fLoc && oLocRet >= 0) {
@@ -942,6 +1105,19 @@ static void leanPass() {
                 slowed++;
                 continue;
             }
+            if (c.kind == K_MIRROR && cCapP && intervalFnsReady() && api->is_a(classOf(c.o), cCapP)) {  // OwnMirrors
+                bool want = player && ownMirOn && (leanFlags & LEAN_OWNMIR);
+                auto it = leanSlowed.find(c.o);
+                bool mine = ownMirs.count(c.o) != 0;
+                if (want && it == leanSlowed.end() && offNow + onNow + mirN < 300) {
+                    if (tickOn(c.o, false)) {
+                        float was = tickInterval(c.o, false);
+                        if (was < ownMirIv) { setTickInterval(c.o, false, ownMirIv); leanSlowed[c.o] = {c.idx, false, was}; ownMirs[c.o] = c.idx; mirN++; }
+                    }
+                } else if (!want && mine && it != leanSlowed.end()) {
+                    setTickInterval(c.o, false, it->second.iv); leanSlowed.erase(it); ownMirs.erase(c.o); mirN++;
+                } else if (!want && mine) ownMirs.erase(c.o);
+            }
             bool wantOff = isFar || (c.kind == K_MIRROR ? leanMirrors && !player : c.kind == K_WHEEL ? wheelsOff : c.kind == K_OTHER ? false : engineOff);
             bool ours = leanOff.count(c.o) != 0;
             if (offNow + onNow >= 300) continue;  // the rest next pass: 2600 flips in one frame was a 400 ms hitch
@@ -1015,25 +1191,163 @@ static void leanPass() {
         }
         slowedNow += farNow;
     }
+    static int oOwnerA = -2, oPSA = -1;
+    if (oOwnerA == -2) { oOwnerA = off(cActorT, "Owner"); oPSA = off(cPawn, "PlayerState"); }
     if (intervalFnsReady())
         for (auto& x : leanSlowList) {
             if (offNow + onNow + slowedNow >= 300) break;
             if (!alive(x.o, x.idx)) continue;
-            bool mine = x.owner && players(x.owner);
+            uintptr_t ow = x.owner;
+            if (x.kind == K_CARMOD) {   // its car: VehicleRef (set from GetParentActor every tick, on a client too), else Owner
+                static std::unordered_map<uintptr_t, int> oRef;
+                uintptr_t c = classOf(x.o);
+                auto r = oRef.find(c);
+                if (r == oRef.end()) r = oRef.emplace(c, off(c, "VehicleRef")).first;
+                ow = r->second >= 0 ? get<uintptr_t>(x.o + r->second) : 0;
+                if (!ow && oOwnerA >= 0) ow = get<uintptr_t>(x.o + oOwnerA);
+            }
+            bool mine = ow && (players(ow) || (x.kind == K_CARMOD && oPSA >= 0 && api->is_a(classOf(ow), cPawn) && get<uintptr_t>(ow + oPSA)));
             auto it = leanSlowed.find(x.o);
             if (!mine && it == leanSlowed.end()) {
                 if (!tickOn(x.o, x.actor)) continue;
-                float want = x.kind == K_WIDGET ? 0.25f : 1.0f, was = tickInterval(x.o, x.actor);
+                float want = x.kind == K_WIDGET ? 0.25f : x.kind == K_CARMOD ? carModsIv : 1.0f, was = tickInterval(x.o, x.actor);
                 if (was >= want) continue;
                 setTickInterval(x.o, x.actor, want);
                 leanSlowed[x.o] = {x.idx, x.actor, was};
                 slowedNow++;
+                static int toldCarMods;
+                if (x.kind == K_CARMOD && ++toldCarMods % 100 == 1) MT_LOG("lean world: car mod actors slowed: %d so far (%s)", toldCarMods, objName(classOf(x.o)).c_str());
             } else if (mine && it != leanSlowed.end()) {
                 setTickInterval(x.o, x.actor, it->second.iv);
                 leanSlowed.erase(it);
                 slowedNow++;
             }
         }
+    // ---- NearUnseenCars and AnimDistance ----
+    int unseenNow = 0, animNow = 0, animChg = 0;
+    bool unseenActive = unseenOn && (leanFlags & LEAN_UNSEEN), animActive = animOn && (leanFlags & LEAN_ANIM);
+    double meU[3];
+    bool haveU = (unseenActive || animActive || !unseenCars.empty() || !leanAnimS.empty()) && intervalFnsReady() && playerLoc(meU);
+    static uintptr_t fRecent, cAIC;
+    static int oRecTol = -2, oRecRet, oPS;
+    if (haveU && oRecTol == -2) {
+        fRecent = api->find_object("Function", "WasRecentlyRendered", "Actor");
+        cAIC = api->find_object("Class", "AIController", "/Script/AIModule");
+        oPS = off(cPawn, "PlayerState");
+        oRecTol = fRecent ? off(fRecent, "Tolerance") : -1;
+        oRecRet = fRecent ? off(fRecent, "ReturnValue") : -1;
+        if (!fRecent || oRecTol < 0 || oRecRet < 0 || !cAIC || oPS < 0) { oRecTol = -1; MT_LOG("lean world: WasRecentlyRendered / AIController / Pawn.PlayerState not found -- NearUnseenCars skipped"); }
+    }
+    if (haveU && oRecTol >= 0 && (unseenActive || !unseenCars.empty())) {
+        for (auto& v : leanVehs) {
+            if (!alive(v.v, v.idx)) continue;
+            bool inSet = unseenCars.count(v.v) != 0;
+            if (!inSet && ((size_t)(&v - leanVehs.data()) & 3) != (phase & 3)) continue;  // slowed cars are looked at every pass: seen again = back at once
+            if (offNow + onNow + slowedNow + unseenNow >= 300) break;
+            bool want = false;
+            uintptr_t ctrl = get<uintptr_t>(v.v + oCtrl);
+            if (unseenActive && !(ctrl && !api->is_a(classOf(ctrl), cAIC)) && !get<uintptr_t>(v.v + oPS)) {
+                double at[3];
+                if (locOf(v.v, at)) {
+                    double dx = at[0] - meU[0], dy = at[1] - meU[1], d2 = dx * dx + dy * dy;
+                    if (d2 > (double)nearCm * nearCm && d2 < (double)farCm * farCm) {
+                        unsigned char p[32] = {0};
+                        api->process_event(v.v, fVel, p);
+                        double* vel = (double*)(p + oVelRet);
+                        if (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2] >= 50.0 * 50.0) {  // parked cars have their own rules
+                            unsigned char q[16] = {0};
+                            float tol = 1.0f;
+                            memcpy(q + oRecTol, &tol, 4);
+                            api->process_event(v.v, fRecent, q);
+                            want = q[oRecRet] == 0;
+                        }
+                    }
+                }
+            }
+            if (want) {
+                unseenCars[v.v] = v.idx;
+                auto slow = [&](uintptr_t o, int idx, bool actor) {
+                    if (offNow + onNow + slowedNow + unseenNow >= 300 || leanUnseen.count(o)) return;
+                    unseenNow++;
+                    float was = tickOn(o, actor) ? tickInterval(o, actor) : 1e9f;
+                    if (was >= 0.1f) { leanUnseen[o] = {idx, actor, -1}; return; }  // off, or slower than this already: not ours
+                    setTickInterval(o, actor, 0.1f);
+                    leanUnseen[o] = {idx, actor, was};
+                };
+                slow(v.v, v.idx, true);
+                for (auto& c : v.comps) if (c.kind != K_MIRROR && c.kind != K_DESPAWN && alive(c.o, c.idx)) slow(c.o, c.idx, false);
+            } else if (inSet) {
+                bool done = true;
+                auto back = [&](uintptr_t o) {
+                    auto it = leanUnseen.find(o);
+                    if (it == leanUnseen.end()) return;
+                    if (it->second.iv >= 0) {
+                        if (offNow + onNow + slowedNow + unseenNow >= 300) { done = false; return; }
+                        if (alive(o, it->second.idx)) setTickInterval(o, it->second.actor, it->second.iv);
+                        unseenNow++;
+                    }
+                    leanUnseen.erase(it);
+                };
+                back(v.v);
+                for (auto& c : v.comps) back(c.o);
+                if (done) unseenCars.erase(v.v);
+            }
+        }
+    }
+    if (haveU && (animActive || !leanAnimS.empty())) {
+        std::unordered_map<uintptr_t, float> wantOf;  // owner -> interval wanted, 0 = the mesh's own
+        for (size_t xi = 0; xi < leanAnimList.size(); xi++) {
+            if ((xi & 3) != (phase & 3)) continue;
+            if (offNow + onNow + slowedNow + unseenNow + animNow >= 300) break;
+            auto& x = leanAnimList[xi];
+            if (!alive(x.o, x.idx) || !alive(x.owner, x.ownerIdx)) continue;
+            auto w = wantOf.find(x.owner);
+            if (w == wantOf.end()) {
+                float r = 0;
+                double at[3];
+                if (animActive && !players(x.owner) && locOf(x.owner, at)) {
+                    double dx = at[0] - meU[0], dy = at[1] - meU[1], d2 = dx * dx + dy * dy;
+                    r = d2 < 3000.0 * 3000 ? 0.f : d2 < 10000.0 * 10000 ? 0.05f : d2 < 30000.0 * 30000 ? 0.2f : 0.5f;
+                }
+                w = wantOf.emplace(x.owner, r).first;
+            }
+            float want = w->second;
+            auto it = leanAnimS.find(x.o);
+            if (it != leanAnimS.end() && it->second.cur == want && (it->second.iv >= 0 || it->second.stamp == (unsigned)(phase >> 5))) continue;  // a marker is looked at again every 8 s: the game turns meshes' ticks on and off
+            if (it != leanAnimS.end() && it->second.iv >= 0) {
+                if (want == 0) { setTickInterval(x.o, false, it->second.iv); leanAnimS.erase(it); }
+                else { setTickInterval(x.o, false, want); it->second.cur = want; }
+                animNow++; animChg++;
+                continue;
+            }
+            if (it != leanAnimS.end()) leanAnimS.erase(it);  // a marker
+            if (want == 0) continue;
+            animNow++;
+            bool tOn = tickOn(x.o, false);
+            float was = tOn ? tickInterval(x.o, false) : 1e9f;
+            if (was >= want) { leanAnimS[x.o] = {x.idx, false, -1, false, want, (unsigned)(phase >> 5), (char)(tOn ? 2 : 1)}; continue; }  // off, or slower already: not ours
+            setTickInterval(x.o, false, want);
+            leanAnimS[x.o] = {x.idx, false, was, false, want};
+            animChg++;
+        }
+    }
+    {
+        static int told2;
+        told2++;
+        if (told2 % 8 == 0) {  // meshes and cars the game streamed out or destroyed leave the sets
+            for (auto* m : {&leanUnseen, &leanAnimS})
+                for (auto i = m->begin(); i != m->end();) i = alive(i->first, i->second.idx) ? std::next(i) : m->erase(i);
+            for (auto i = unseenCars.begin(); i != unseenCars.end();) i = alive(i->first, i->second) ? std::next(i) : unseenCars.erase(i);
+        }
+        if (told2 <= 3 || told2 % 20 == 0 || unseenNow + animChg + mirN >= 100) {
+            int uT = 0, aT = 0, aOff = 0, aSlow = 0, mT = 0;
+            for (auto& [o, i] : ownMirs) mT += alive(o, i);
+            for (auto& [o, w] : leanUnseen) uT += w.iv >= 0 && alive(o, w.idx);
+            for (auto& [o, w] : leanAnimS) if (alive(o, w.idx)) { aT += w.iv >= 0; aOff += w.iv < 0 && w.why == 1; aSlow += w.iv < 0 && w.why == 2; }
+            MT_LOG("lean world 2: unseen cars %zu (%d ticks at 10/s, %d changed now), anim meshes %d slowed (%d tick off, %d already slower) of %zu (%d changed now), own mirror captures %d at %.0f Hz (%d now)",
+                   unseenCars.size(), uT, unseenNow, aT, aOff, aSlow, leanAnimList.size(), animChg, mT, 1.0f / ownMirIv, mirN);
+        }
+    }
     static int told;
     if (told < 3 || offNow + onNow >= 300 || slowedNow >= 100) {
         told++;
@@ -1043,7 +1357,7 @@ static void leanPass() {
 }
 
 static int leanFlagsBench(int st) {
-    leanFlags = leanFlagsIni | (st >= 0 && bStates[st].lean > 0 ? bStates[st].lean : 0);
+    leanFlags = (leanFlagsIni | (st >= 0 && bStates[st].lean > 0 ? bStates[st].lean : 0)) & ~(st >= 0 ? bStates[st].without : 0);
     if (!(leanFlags & LEAN_WHEELS)) for (auto& [k, w] : vwatch) w.frozen = false;  // a stale z0 would read as "sank" next time
     return leanFlags;
 }
@@ -1095,7 +1409,7 @@ static void tick(void*) {
     static int oPawnT = -2;
     if (oPawnT == -2) { uintptr_t cCtl = api->find_object("Class", "Controller", "/Script/Engine"); oPawnT = cCtl ? off(cCtl, "Pawn") : -1; }
     uintptr_t meT = pc;
-    bool inWorldT = meT && oPawnT >= 0 && get<uintptr_t>(meT + oPawnT);
+    bool inWorldT = (meT && pcIsCtl && oPawnT >= 0 && get<uintptr_t>(meT + oPawnT)) || (dedicated && meT && leanCars >= 1);
     if (on && leanWorld && !leanPaused && inWorldT && GetTickCount() - leanAt >= 250) { leanAt = GetTickCount(); leanPass(); }
     // the hook drains queued work more than once a frame: count a frame only when world time moved
     struct { uintptr_t ctx; double ret; } t = {pc, 0};
@@ -1115,18 +1429,25 @@ static void tick(void*) {
 // ---- plugin thread ----
 static uintptr_t findPc() {
     static uintptr_t cls = api->find_object("Class", "PlayerController", "/Script/Engine");
+    static uintptr_t gs = api->find_object("Class", "GameStateBase", "/Script/Engine");
+    uintptr_t state = 0;
     for (int i = 0, n = api->num_objects(); i < n; i++) {
         uintptr_t o = api->object(i);
-        if (o && !isCDO(o) && api->is_a(classOf(o), cls)) return o;
+        if (!o || isCDO(o)) continue;
+        if (api->is_a(classOf(o), cls)) { pcIsCtl = true; return o; }
+        if (dedicated && !state && gs && api->is_a(classOf(o), gs)) state = o;
     }
-    return 0;
+    pcIsCtl = state == 0;
+    return state;
 }
 static bool pcAlive() {
     static uintptr_t cls = api->find_object("Class", "PlayerController", "/Script/Engine");
     uintptr_t o = pc;
     if (!o) return false;
     int idx = get<int>(o + L().obj_index, -1);
-    return idx >= 0 && api->object(idx) == o && api->is_a(classOf(o), cls);
+    if (idx < 0 || api->object(idx) != o) return false;
+    // the GameState stand-in is looked up again every 3 s, so a joining player's controller takes over
+    return api->is_a(classOf(o), cls);
 }
 
 static DWORD WINAPI leanThread(LPVOID) {
@@ -1139,13 +1460,17 @@ static DWORD WINAPI leanThread(LPVOID) {
 
 static DWORD WINAPI run(LPVOID) {
     if (!api->wait_engine(INFINITE)) return 0;
+    if (navCullOn && !dedicated) navcull::start();
+    if (navSkipOn && !dedicated) navskip::start();
+    if (miniHalfOn && !dedicated) minitick::start();
     ksl = api->find_object("KismetSystemLibrary", "Default__KismetSystemLibrary", "/Script/Engine");
     fExec = api->find_object("Function", "ExecuteConsoleCommand", "KismetSystemLibrary");
     fRead = api->find_object("Function", "GetConsoleVariableFloatValue", "KismetSystemLibrary");
     statics = api->find_object("GameplayStatics", "Default__GameplayStatics", "/Script/Engine");
     fTime = api->find_object("Function", "GetTimeSeconds", "GameplayStatics");
     if (!ksl || !fExec || !fRead || !statics || !fTime) { MT_LOG("FAILED: engine functions not found"); return 0; }
-    MT_LOG("Performance loaded: target %g fps, %zu steps, Ctrl+F%d switches it off/on", target, steps.size(), hotkey);
+    MT_LOG("Performance loaded: target %g fps, %zu steps, Ctrl+%s switches it off/on", target, steps.size(), hotkeyName.c_str());
+    if (dedicated) MT_LOG("dedicated server: lean world runs without a local player (parked cars only, nothing by distance)");
     QueryPerformanceFrequency(&freq);
     bool down = false;
     DWORD findAt = 0;
@@ -1153,7 +1478,7 @@ static DWORD WINAPI run(LPVOID) {
         if (api->stopping()) return 0;   // the game is closing: this thread ends with it
         DWORD now = GetTickCount();
         if (now - findAt >= 3000 && api->game_thread_ready() && !pcAlive()) { pc = findPc(); findAt = now; }
-        bool k = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F1 + hotkey - 1) & 0x8000);
+        bool k = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(hotkey) & 0x8000);
         if (k && !down) InterlockedExchange(&toggle, 1);
         down = k;
         static bool cDown;
@@ -1166,34 +1491,72 @@ static DWORD WINAPI run(LPVOID) {
 }
 
 extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
+    { wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH); dedicated = wcsstr(exe, L"MotorTownServer") != nullptr; }
     if (!attach(a)) return 1;
     if (iniDisabled(INI)) return 0;
     target = iniNum(INI, L"Performance", L"TargetFPS", 60);
     int minSp = iniInt(INI, L"Performance", L"MinScreenPercentage", 70);
     bool governor = iniInt(INI, L"Performance", L"Governor", 1) != 0;
-    hotkey = iniInt(INI, L"Performance", L"Hotkey", 7);  // Ctrl+F<n>; F9 MTNet, F10 Vehicle Parker, F8 Water Physics
-    if (hotkey < 1 || hotkey > 12) hotkey = 7;
+    // Ctrl+Delete by default (11-24: Ctrl+F7 is bound in the game). "Delete", or 1-12 for Ctrl+F<n> as before.
+    iniSet(INI, L"Performance", L"Hotkey", L"Delete");
+    std::wstring hk = iniGet(INI, L"Performance", L"Hotkey");
+    int fn = _wtoi(hk.c_str());
+    if (fn >= 1 && fn <= 12) { hotkey = VK_F1 + fn - 1; hotkeyName = "F" + std::to_string(fn); }
+    else { hotkey = VK_DELETE; hotkeyName = "Delete"; }
     if (target < 10) target = 10;
     benchMode = iniInt(INI, L"Performance", L"Bench", 0) != 0;
     leanWorld = iniInt(INI, L"Performance", L"LeanWorld", 1) != 0;
     slowWidgets = iniInt(INI, L"Performance", L"SlowWidgets", 1) != 0;
     slowMarkers = iniInt(INI, L"Performance", L"SlowMarkers", 1) != 0;
+    slowCarMods = iniInt(INI, L"Performance", L"SlowCarMods", 1) != 0;
+    navCullOn = iniInt(INI, L"Performance", L"MinimapRoadCull", 1) != 0;
+    navSkipOn = iniInt(INI, L"Performance", L"MinimapNodeSkip", 1) != 0;
+    miniHalfOn = iniInt(INI, L"Performance", L"MinimapHalfRate", 1) != 0;
+    autoCensus = iniInt(INI, L"Performance", L"AutoCensus", 0) != 0;
+    symbolsWanted = iniInt(INI, L"Performance", L"Symbols", 0) != 0 || GetFileAttributesW(symbolsPath().c_str()) == INVALID_FILE_ATTRIBUTES;
+    engineParallel = iniInt(INI, L"Performance", L"EngineParallel", 1) != 0 && !dedicated;
+    { std::wstring v = iniGet(INI, L"Performance", L"SlowCarModsSeconds"); if (!v.empty() && _wtof(v.c_str()) > 0) carModsIv = (float)_wtof(v.c_str()); }
+    unseenOn = iniInt(INI, L"Performance", L"NearUnseenCars", 0) != 0;
+    nearCm = 100.0f * iniInt(INI, L"Performance", L"UnseenNearMeters", 60);
+    animOn = iniInt(INI, L"Performance", L"AnimDistance", 0) != 0;  // off by default (11-24): the game already switches distant characters' meshes off itself
+    ownMirOn = iniInt(INI, L"Performance", L"OwnMirrors", 1) != 0;
+    int hz = iniInt(INI, L"Performance", L"OwnMirrorsHz", 30);
+    ownMirIv = 1.0f / (float)(hz > 1 ? hz : 1);
     farLogic = iniInt(INI, L"Performance", L"FarLogic", 1) != 0;
     farLogicCm = 100.0f * iniInt(INI, L"Performance", L"FarLogicMeters", 300);
     farCm = 100.0f * iniInt(INI, L"Performance", L"FarMeters", 1000);
+    {   // CvarBench="name=value;name=value" (empty = off)
+        std::wstring cb = iniGet(INI, L"Performance", L"CvarBench");
+        size_t at = 0;
+        while (at < cb.size()) {
+            size_t semi = cb.find(L';', at); if (semi == std::wstring::npos) semi = cb.size();
+            std::wstring item = cb.substr(at, semi - at); at = semi + 1;
+            size_t eq = item.find(L'=');
+            if (eq != std::wstring::npos && eq > 0) cvItems.push_back({item.substr(0, eq), (float)_wtof(item.c_str() + eq + 1), 0, {}});
+        }
+        if (!cvItems.empty()) MT_LOG("cvar bench armed: %zu variables", cvItems.size());
+        std::wstring sc = iniGet(INI, L"Performance", L"StartCvars");
+        for (size_t at2 = 0; at2 < sc.size();) {
+            size_t semi = sc.find(L';', at2); if (semi == std::wstring::npos) semi = sc.size();
+            std::wstring item = sc.substr(at2, semi - at2); at2 = semi + 1;
+            size_t eq = item.find(L'=');
+            if (eq != std::wstring::npos && eq > 0) startCvars.push_back({item.substr(0, eq), (float)_wtof(item.c_str() + eq + 1)});
+        }
+    }
     gcSeconds = iniInt(INI, L"Performance", L"GCSeconds", 600);  // 2026-11-10: every ~61 s gave 200-400 ms frames each minute; at 600 one 154 ms frame in 10 min, memory flat
-    parkedEngines = iniInt(INI, L"Performance", L"ParkedEngines", 1) != 0;
+    parkedEngines = iniInt(INI, L"Performance", L"ParkedEngines", 0) != 0;  // 2026-11-26 the user: stopped cars woke up abruptly (wheels sunk, ships never active); the five vehicle savings are off by default
     leanMirrors = iniInt(INI, L"Performance", L"Mirrors", 1) != 0;       // mirrors off on cars nobody drives (+12%)
     slowDespawn = iniInt(INI, L"Performance", L"DespawnTimers", 1) != 0; // despawn timers once a second
-    wheelsScope = iniInt(INI, L"Performance", L"ParkedWheels", 1);
-    if (wheelsScope < 0 || wheelsScope > 2) wheelsScope = 1;
+    wheelsScope = iniInt(INI, L"Performance", L"ParkedWheels", 0);
+    if (wheelsScope < 0 || wheelsScope > 2) wheelsScope = 0;
     wheelsCm = 100.0f * iniInt(INI, L"Performance", L"ParkedWheelsMeters", 150);
     sinkCm = (float)iniInt(INI, L"Performance", L"WheelsSinkCm", 10);
     leanFlags = leanFlagsIni = (wheelsScope ? LEAN_WHEELS : 0) |
-                               (iniInt(INI, L"Performance", L"ParkedCars", 1) ? LEAN_ACTOR : 0) |
-                               (iniInt(INI, L"Performance", L"FarCarsAsleep", 1) ? LEAN_FAR : 0);  // bench 2026-11-10: wheels +5.5%; own update +5.9%, far asleep +5.5%, both +6.2% (they overlap)
+                               (iniInt(INI, L"Performance", L"ParkedCars", 0) ? LEAN_ACTOR : 0) |
+                               (iniInt(INI, L"Performance", L"FarCarsAsleep", 0) ? LEAN_FAR : 0) |
+                               (unseenOn ? LEAN_UNSEEN : 0) | (animOn ? LEAN_ANIM : 0) | (ownMirOn ? LEAN_OWNMIR : 0);  // bench 2026-11-10: wheels +5.5%; own update +5.9%, far asleep +5.5%, both +6.2% (they overlap)
     if (leanWorld) CloseHandle(CreateThread(nullptr, 0, leanThread, nullptr, 0, nullptr));
-    if (benchMode) MT_LOG("bench mode: governor and lean settings off; Ctrl+F%d starts the bench", hotkey);
+    if (benchMode) MT_LOG("bench mode: governor and lean settings off; Ctrl+%s starts the bench", hotkeyName.c_str());
     if (minSp < 30) minSp = 30;
     // screen percentage first: the cheapest big GPU win under TSR
     for (int sp = 90; sp > minSp; sp -= 10) steps.push_back({L"r.ScreenPercentage", (float)sp});
@@ -1213,8 +1576,10 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     }
     // Physics ([Performance] Physics, 1; an experiment, 2026-11-10): the game's DefaultEngine.ini sets the sleep
     // threshold to 0, so no parked car, trailer or cargo ever stops simulating, and runs the solver's island groups
-    // serially. Possibly deliberate (something that must not fall asleep): Ctrl+<Hotkey> is the way back.
-    if (iniInt(INI, L"Performance", L"Physics", 1)) {
+    // serially. Off by default (2026-11-23): no gain measured (11-10), the threshold never takes, and parallel island
+    // groups crashed the game in Chaos' Integrate ParallelFor a second after lean world came on -- the serial mode is
+    // the game's on purpose.
+    if (iniInt(INI, L"Performance", L"Physics", 0)) {
         lean.push_back({L"p.ChaosSolverCollisionDefaultLinearSleepThreshold", 1});  // cm/s, a physical material's own default
         lean.push_back({L"p.Chaos.Solver.IslandGroups.ParallelMode", 1});
     }

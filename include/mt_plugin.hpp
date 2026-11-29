@@ -4,8 +4,10 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwctype>
 #include <set>
+#include <type_traits>
 #include <string>
 #include <vector>
 #include "mt_plugin_api.h"
@@ -17,8 +19,19 @@ inline bool loggingOn();
 // With this plugin's log off, the arguments are not even evaluated: no name lookups, no strings.
 #define MT_LOG(...) (::mt::loggingOn() ? ::mt::api->log(::mt::api, __VA_ARGS__) : (void)0)
 
-template <class T> T get(uintptr_t p, T def = T{}) { T v; return api->read(p, &v, sizeof v) ? v : def; }
-inline bool rd(uintptr_t p, void* out, size_t n) { return api->read(p, out, n) != 0; }
+// Reads in the plugin itself, with the loader's rule (below 0x10000 fails, any fault fails): through api->read each
+// field cost a call into version.dll, ~2.4% of the game thread across the plugins (in-process profile, 2026-11-28).
+inline bool rd(uintptr_t p, void* out, size_t n) {
+    if (p < 0x10000) return false;
+    __try { memcpy(out, (const void*)p, n); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+template <class T> T get(uintptr_t p, T def = T{}) {   // its own guard: a known size copies as one move
+    static_assert(std::is_trivially_copyable<T>::value, "get<> copies raw memory");
+    if (p < 0x10000) return def;
+    __try { T v; memcpy(&v, (const void*)p, sizeof v); return v; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return def; }
+}
 inline bool wr(uintptr_t p, const void* in, size_t n) { return api->write(p, in, n) != 0; }
 
 inline std::string name(uint32_t i) { char b[1100]; int n = api->name(i, b, sizeof b); return { b, (size_t)n }; }
