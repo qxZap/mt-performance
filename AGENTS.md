@@ -31,4 +31,9 @@ folder is the check, so log what you need to see in game.
 A CPU-side frame-rate plugin. Lean world switches ticks off on what no player drives or sees (see README), spread
 over 4 passes and capped at 300 flips per pass so the game thread never stalls. `Bench=1` runs the A/B bench that
 produced the README's numbers. Never `gc.AllowIncrementalReachability` (game code has no write barriers). The source
-of truth is `D:\MTLiveMap\mt_loader\plugins\performance.cpp`; copy changes here.
+of truth is `D:\MTLiveMap\mt_loader\plugins\performance.cpp` (and its `perf_*.hpp`); copy changes here.
+
+The `perf_*.hpp` code patches (`nosmoke`, `cargoplace`, `navcull`, `navskip`) follow one shape: a unique signature, a
+stub near the exe (`nearBlock`, so rel32 jumps reach), a C function deciding per call, and a log line saying on or
+off. A signature that does not match exactly once leaves that part off. Find new targets with `HitchProfile=1`: its
+"heaviest path" report and `ProfileFocus` name the functions to read.

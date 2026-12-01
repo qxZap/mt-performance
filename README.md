@@ -25,8 +25,14 @@ City fps on Jeju over the fortnight of work (same save, same spot): 36-50 -> ~96
 | `MinimapNodeSkip` | 1 | skips the minimap's 36k-node road-graph walk when it would draw nothing | +3-4% |
 | `MinimapHalfRate` | 1 | the minimap's map icons update every other frame | +1.8% |
 | `EngineParallel` | 1 | the engine's own batched ticks and parallel animation update | +2-4% |
+| `CargoSeconds` | 0.5 | loaded cargo updates twice a second instead of every frame | 100 containers on a ship: 41 -> 74 fps |
+| `CargoPlaceSkip` | 1 | loading a container no longer re-places, re-attaches and rebuilds the physics of every container already loaded; only the new one is placed | the long freezes while filling a ship are gone (330 containers: 45-50 fps) |
+| `DashboardHz` | 30 | the dashboard of the vehicle you drive updates 30 times a second | ship dashboard 1.17 -> 0.42 ms |
+| `TrafficLOD4Meters` | 120 | traffic from 120 m (game: 200 m) moves the way the game already moves far traffic | 86 -> 100 fps standing in a busy area |
+| `NoIdleSmoke` | 1 | vehicles nobody drives (parked, strapped on a deck or trailer, on the ferry, towed) make no tire smoke or surface dust | |
 | `ParkedEngines` / `ParkedWheels` / `ParkedCars` / `FarCarsAsleep` | 0 | pause parts of parked cars | +5..+18% each, but off: a car woken from it could misbehave |
 | `AutoCensus` / `Symbols` | 0 | developer logs (object census every 5 min, symbol dump) | |
+| `HitchProfile` / `HitchMs` / `ProfileFocus` | 0 / 40 / - | developer: samples the game thread on frames over 40 ms and logs the heaviest call path (`ProfileFocus`: exe offsets to break down) | |
 
 The cars you and other players drive are never touched, and parked cars are no longer paused by default. Ctrl+F7 switches it all off and on and logs the fps of each
 state, as an A/B test.

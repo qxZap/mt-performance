@@ -42,7 +42,12 @@
 #include "perf_navcull.hpp"
 #include "perf_navskip.hpp"
 #include "perf_minitick.hpp"
-static bool miniHalfOn = true;  // [Performance] MinimapHalfRate (perf_minitick.hpp, 2026-11-29)
+#include "perf_smoke.hpp"
+#include "perf_nosmoke.hpp"
+#include "perf_cargoplace.hpp"
+static bool cargoPlaceOn;   // [Performance] CargoPlaceSkip
+static bool noSmokeSrc;   // the source fix for idle tire smoke is in
+static bool miniHalfOn = false; // [Performance] MinimapHalfRate (perf_minitick.hpp, 2026-11-29; off since 11-30: icons jitter at low fps, boats)
 static bool navSkipOn = true;   // [Performance] MinimapNodeSkip (perf_navskip.hpp, 2026-11-28)
 static bool navCullOn = true;   // [Performance] MinimapRoadCull (perf_navcull.hpp, 2026-11-28)
 
@@ -546,6 +551,11 @@ static volatile LONG leanCars;  // vehicles the last lean scan found: "in a worl
 // StartCvars ([Performance] StartCvars="name=value;name=value", 2026-11-28): set once, 5 s into a world, for the whole
 // session -- an A/B of variables together (the bench switches one at a time). Saved\Config Engine.ini is read-only here.
 static std::vector<std::pair<std::wstring, float>> startCvars;
+// TrafficLOD4Meters ([Performance], 120; 0 = the game's own 200 m; 2026-12-01): AI traffic between 100 and 200 m runs a
+// kinematic move with ground line traces every frame (exe+5b09fe0, vehicle LOD 2-3); the band fills while the player
+// stands, 104 -> 72 fps in 5 min. LOD 4 from 120 m: 4 sessions at the user's save 86.5 / 100.5 / 100.2 / 85.2 fps
+// (base, 120 m, 100 m, base), last 4 min 82 -> 101; nothing seen off by the user at 600 km/h.
+static int lod4Meters = 120;
 // EngineParallel ([Performance] EngineParallel, 1; 2026-11-28): tick.AllowBatchedTicks (runs ticks of one kind as a
 // batch: less of the per-tick DoTask overhead) and a.ForceParallelAnimUpdate (characters' animation update on worker
 // threads). Both 0 in this build. A/B a session each, 4 pairs at the city save: +2.0 / +1.2 / +4.5 / +3.0 fps; a 20-min
@@ -610,16 +620,34 @@ static void second(double fps) {
     inWorld = world ? inWorld + 1 : 0;
     if (!benchMode) cvarBenchSecond(fps, inWorld);
     if (navCullOn && inWorld > 0 && inWorld % 60 == 0) navcull::report();
+    if (noSmokeSrc && inWorld > 0 && inWorld % 10 == 0) nosmoke::report();
+    if (cargoPlaceOn && inWorld > 0 && inWorld % 10 == 0) cargoplace::report();
     static bool startDone;
-    if (!startDone && inWorld >= 5 && (!startCvars.empty() || engineParallel)) {
+    if (!startDone && inWorld >= 5 && (!startCvars.empty() || engineParallel || lod4Meters > 0)) {
         startDone = true;
         if (engineParallel)   // [Performance] EngineParallel (2026-11-28): the engine's own batching / parallel anim
             for (const wchar_t* c : {L"tick.AllowBatchedTicks 1", L"a.ForceParallelAnimUpdate 1"}) exec(c);
         if (engineParallel) MT_LOG("engine parallel: tick.AllowBatchedTicks %g, a.ForceParallelAnimUpdate %g", readCvar(L"tick.AllowBatchedTicks"), readCvar(L"a.ForceParallelAnimUpdate"));
+        if (lod4Meters > 0) {
+            wchar_t c[96]; swprintf(c, 96, L"mh.vehicleLOD4Distance %d", lod4Meters * 100); exec(c);
+            MT_LOG("traffic: vehicle LOD 4 from %d m (mh.vehicleLOD4Distance reads %g)", lod4Meters, readCvar(L"mh.vehicleLOD4Distance"));
+        }
         for (auto& [k, v] : startCvars) {
             wchar_t c[160]; swprintf(c, 160, L"%ls %g", k.c_str(), v); exec(c);
             MT_LOG("start cvar %ls = %g (reads %g)", k.c_str(), v, readCvar(k.c_str()));
         }
+    }
+    // [Performance] LogCvars="name;name" (2026-11-30): their values, 10 s into a world and every 2 min after
+    static std::wstring logCvars = iniGet(INI, L"Performance", L"LogCvars");
+    if (!logCvars.empty() && inWorld >= 10 && inWorld % 120 == 10) {
+        std::string line;
+        for (size_t a = 0; a < logCvars.size();) {
+            size_t b = logCvars.find(L';', a); if (b == std::wstring::npos) b = logCvars.size();
+            std::wstring k = logCvars.substr(a, b - a); a = b + 1;
+            if (k.empty()) continue;
+            char t[200]; snprintf(t, sizeof t, " %ls=%g", k.c_str(), readCvar(k.c_str())); line += t;
+        }
+        MT_LOG("cvars:%s", line.c_str());
     }
     // a census of what is left, 60 s into a world and every 5 min after (not while the bench switches lean off)
     // only with logging on: with it off there is nowhere to write them, and a census is a ~70 ms frame. 11-29: and only
@@ -772,7 +800,7 @@ static void census() {
 // Wheels are left alone: they hold the car on its springs. What this turned off goes back on when the car gets a
 // driver, and all of it when Ctrl+<Hotkey> switches the plugin off -- only what this itself turned off.
 // The object scan runs on the plugin thread every 5 s; the game thread only flips what changed, once a second.
-enum { K_NONE, K_VEH, K_MIRROR, K_ENGINE, K_DESPAWN, K_WHEEL, K_WIDGET, K_MARKER, K_OTHER, K_FARACTOR, K_SKEL, K_CARMOD };  // K_OTHER: any other component of a car
+enum { K_NONE, K_VEH, K_MIRROR, K_ENGINE, K_DESPAWN, K_WHEEL, K_WIDGET, K_MARKER, K_OTHER, K_FARACTOR, K_SKEL, K_CARMOD, K_HALF, K_CARGO, K_PANEL };  // K_OTHER: any other component of a car
 // Slowed, not switched off (bench round 3, 2026-11-10): 3D widgets 4 times a second (+6.5%), map markers and spawners
 // once a second (+4.3%), except on a player's own vehicle or character. [Performance] SlowWidgets, SlowMarkers.
 struct LSlow { uintptr_t o; int idx; bool actor; uint8_t kind; uintptr_t owner; };
@@ -820,6 +848,18 @@ static bool canEverTick(uintptr_t o, bool actor) {
     return t >= 0 && oCan >= 0 && (get<uint8_t>(o + t + oCan) & 2);
 }
 static float farLogicCm = 30000;
+static float dashIv = 1.0f / 30, roadSideIv = 0;   // [Performance] DashboardHz (30; 0 = off; 11-30: ship dashboard 1.17 -> 0.42 ms) / RoadSideHz (off) -> tick interval
+// [Performance] CargoSeconds (0.5; 0 = off), 2026-11-30: a loaded cargo actor (Net_CarrierComponent set) ticks at this
+// interval instead of every frame. 100 containers on a ship cost 6.8 ms a frame (0.068 ms each, Container_20ft_C's own tick);
+// the interval passes the summed delta, so timers keep their pace. Back to its own interval as soon as it is unloaded.
+static float cargoIv = 0.5f;
+// [Performance] HidePanelMap (2026-11-30, test): the vehicle control panel's cargo list carries a map (ControlPanelCargoListWidget
+// .MapWidget); with hundreds of cargo loaded, frames while the panel is open go to Slate line drawing (exe+1b19fda, segment
+// joints) and loading gets slower with every container. 1 = that map is collapsed whenever the panel exists.
+static bool hidePanelMap = false;
+static int oPanelMap = -1;
+static int oCarrier = -1;
+static bool noIdleSmoke = true;   // [Performance] NoIdleSmoke (perf_smoke.hpp, 2026-11-30)
 static const char* const kMarkers[] = {"TrashBagSpawner_01_C", "TrashBag_C", "TrashBin_Spawner_01_C", "TrashBin_Spawner_02_C",
     "VehicleSellerMarker_C", "MTDealerVehicleSpawnPoint", "DeliveryMarker_C", "MWorldVehicleSpawnPoint", "TrailerMarker_C",
     "TruckJobMarker_C", "VehicleDeliveryMarker_C", "PriceMarker_C", "MTCargoSpawner", "TowRequestMarker_C",
@@ -888,6 +928,22 @@ static void leanScan() {
             std::string n = objName(c);
             for (const char* m : kCarMods) if (n == m) { r = K_CARMOD; break; }
         }
+        // 2026-11-30: the player's own dashboard (0.35 ms/frame in a car, 0.47 at 500 km/h) and the road-side list
+        // (0.03 ms at 80 km/h, up to 0.59 at 500): slowed for everyone, the player included ([Performance] DashboardHz, RoadSideHz)
+        if (r == K_NONE && hidePanelMap) {
+            static uintptr_t cPanelW = api->find_object("Class", "ControlPanelCargoListWidget", "/Script/MotorTown");
+            if (cPanelW && oPanelMap < 0) oPanelMap = off(cPanelW, "MapWidget");
+            if (cPanelW && oPanelMap >= 0 && api->is_a(c, cPanelW)) r = K_PANEL;
+        }
+        if (r == K_NONE && cargoIv > 0) {
+            static uintptr_t cCargo = api->find_object("Class", "MTCargo", "/Script/MotorTown");
+            if (cCargo && oCarrier < 0) oCarrier = off(cCargo, "Net_CarrierComponent");
+            if (cCargo && oCarrier >= 0 && api->is_a(c, cCargo)) r = K_CARGO;
+        }
+        if (r == K_NONE && (dashIv > 0 || roadSideIv > 0)) {
+            std::string n = objName(c);
+            if ((dashIv > 0 && n == "MTDashboard") || (roadSideIv > 0 && n == "MTRoadSideList")) r = K_HALF;
+        }
         if (r == K_NONE && cCompT && api->is_a(c, cCompT)) r = K_OTHER;
         if (r == K_NONE && farLogic && api->is_a(c, cActorT)) {
             static uintptr_t cCtl = api->find_object("Class", "Controller", "/Script/Engine");
@@ -915,6 +971,9 @@ static void leanScan() {
         else if (k == K_WIDGET) slow.push_back({o, i, false, k, outerOf(o)});
         else if (k == K_MARKER) slow.push_back({o, i, true, k, o});
         else if (k == K_CARMOD) slow.push_back({o, i, true, k, 0});   // owner: read each pass
+        else if (k == K_CARGO) slow.push_back({o, i, true, k, 0});
+        else if (k == K_PANEL) slow.push_back({o, i, false, k, 0});
+        else if (k == K_HALF) slow.push_back({o, i, api->is_a(classOf(o), cActorT) != 0, k, 0});
         else if (k == K_FARACTOR) { farAt[o] = i; if (canEverTick(o, true)) farList.push_back({o, i, true, o, i}); }
         else if (k != K_NONE) comps.push_back({outerOf(o), {o, i, k}});
     }
@@ -954,6 +1013,17 @@ static void leanScan() {
     if (toldMir++ < 3) MT_LOG("lean world: mirror components: %d on a vehicle, %d with none above them", mirOn, mirOrphan);
 }
 static bool alive(uintptr_t o, int idx) { return api->object(idx) == o; }
+static idlesmoke::VehWheels smokeVehicles() {   // idle smoke (perf_smoke.hpp): every vehicle with its wheel components
+    idlesmoke::VehWheels r;
+    std::lock_guard<std::mutex> g(leanLock);
+    for (auto& v : leanVehs) {
+        if (!alive(v.v, v.idx)) continue;
+        std::vector<uintptr_t> w;
+        for (auto& c : v.comps) if (c.kind == K_WHEEL && alive(c.o, c.idx)) w.push_back(c.o);
+        if (!w.empty()) r.push_back({v.v, w});
+    }
+    return r;
+}
 static void setInterval(uintptr_t o, float v) {
     unsigned char p[16] = {0};
     memcpy(p + oSetIv, &v, 4);
@@ -1197,6 +1267,50 @@ static void leanPass() {
         for (auto& x : leanSlowList) {
             if (offNow + onNow + slowedNow >= 300) break;
             if (!alive(x.o, x.idx)) continue;
+            if (x.kind == K_PANEL) {   // collapse the panel's map (ESlateVisibility 1 = Collapsed)
+                static uintptr_t fSetVis = api->find_object("Function", "SetVisibility", "Widget");
+                static uintptr_t fGetVis = api->find_object("Function", "GetVisibility", "Widget");
+                uintptr_t m = get<uintptr_t>(x.o + oPanelMap);
+                if (!m || !fSetVis || !fGetVis) continue;
+                unsigned char g[8] = {0}; api->process_event(m, fGetVis, g);
+                if (g[0] == 1) continue;
+                unsigned char p[8] = {1}; api->process_event(m, fSetVis, p);
+                static int toldPanel;
+                if (toldPanel++ < 5) MT_LOG("lean world: control panel map hidden (%s)", objName(classOf(m)).c_str());
+                continue;
+            }
+            if (x.kind == K_CARGO) {   // whoever's cargo: slowed while loaded, restored when not
+                bool loaded = get<uintptr_t>(x.o + oCarrier) != 0;
+                auto it = leanSlowed.find(x.o);
+                if (loaded && it == leanSlowed.end()) {
+                    if (!tickOn(x.o, true)) continue;
+                    float was = tickInterval(x.o, true);
+                    // 0.8-1.2 x the interval, per actor: slowed in one pass, equal intervals tick all together (one ~26 ms frame
+                    // per interval at 380 containers); unequal ones drift apart within a few cycles
+                    float want = cargoIv * (0.8f + 0.4f * (float)((x.o >> 4) % 97) / 96.0f);
+                    if (was >= want) continue;
+                    setTickInterval(x.o, true, want);
+                    leanSlowed[x.o] = {x.idx, true, was};
+                    slowedNow++;
+                    static int toldCargo;
+                    if (++toldCargo % 50 == 1) MT_LOG("lean world: loaded cargo slowed: %d so far (%s)", toldCargo, objName(classOf(x.o)).c_str());
+                } else if (!loaded && it != leanSlowed.end()) {
+                    setTickInterval(x.o, true, it->second.iv);
+                    leanSlowed.erase(it);
+                    slowedNow++;
+                }
+                continue;
+            }
+            if (x.kind == K_HALF) {   // no owner test: the point is the player's own car
+                float want = x.actor ? roadSideIv : dashIv, was = tickInterval(x.o, x.actor);
+                if (want <= 0 || leanSlowed.count(x.o) || !tickOn(x.o, x.actor) || was >= want) continue;
+                setTickInterval(x.o, x.actor, want);
+                leanSlowed[x.o] = {x.idx, x.actor, was};
+                slowedNow++;
+                static int toldHalf;
+                if (toldHalf++ < 5) MT_LOG("lean world: %s at %.0f Hz", objName(classOf(x.o)).c_str(), 1 / want);
+                continue;
+            }
             uintptr_t ow = x.owner;
             if (x.kind == K_CARMOD) {   // its car: VehicleRef (set from GetParentActor every tick, on a client too), else Owner
                 static std::unordered_map<uintptr_t, int> oRef;
@@ -1375,7 +1489,169 @@ static void memoryWatch() {
     MT_LOG("memory: %d objects alive, %u handles open", api->num_objects(), handles);
 }
 
+// ---- hitch profile (27 Nov 2026; [Performance] HitchProfile=1, off by default) ----
+// Loading containers onto the big ship gets slower with every container, and the cost is the game's own. To find the
+// function to fix, a sampler thread watches the frame: while one frame has run over 40 ms (and under 3 s: longer is a
+// load), it suspends the game thread every 2 ms, walks its stack (no allocation while it is frozen) and counts every
+// function on it. Every 10 s with samples it logs the functions that were on the stack most often (inclusive) and the
+// ones at its top (exclusive), as module+offset of the function's start. Nothing runs while frames are fast.
+static bool hitchProfile = false;
+static double hitchMs = 40;   // [Performance] HitchMs: sample frames running longer than this (0 = every frame: a whole-frame profile)
+// [Performance] ProfileFocus=<exe offsets, hex, comma-separated>: also break down, per function, what runs directly under
+// it and what called it (counts are samples; the report gives shares of all samples)
+static std::vector<uintptr_t> hpFoci;
+static volatile DWORD hpTid;
+static volatile LONGLONG hpFrameAt;   // QPC at the last frame boundary the tick saw
+static std::string hpMod(uintptr_t pc) {
+    HMODULE m = nullptr; char b[300];
+    if (!pc || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)pc, &m) || !m) {
+        sprintf_s(b, "%llx", (unsigned long long)pc); return b;
+    }
+    char file[MAX_PATH] = {0}; GetModuleFileNameA(m, file, MAX_PATH);
+    const char* base = strrchr(file, '\\');
+    sprintf_s(b, "%s+%llx", base ? base + 1 : file, (unsigned long long)(pc - (uintptr_t)m));
+    return b;
+}
+// one sample: the start of each function on the game thread's stack, innermost first; returns how many
+static int hpSample(HANDLE th, uintptr_t (&fn)[64]) {
+    int n = 0;
+    if (SuspendThread(th) == (DWORD)-1) return 0;
+    CONTEXT c = {}; c.ContextFlags = CONTEXT_FULL;
+    // 11-28: the unwind faulted on a thread caught mid world load (access violation in RtlVirtualUnwind) and took the
+    // game with it; a bad walk now ends the sample
+    if (GetThreadContext(th, &c)) __try {
+        for (; n < 64 && c.Rip; n++) {
+            DWORD64 img = 0;
+            PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &img, nullptr);
+            if (!f) { fn[n] = (uintptr_t)c.Rip; c.Rip = *(DWORD64*)c.Rsp; c.Rsp += 8; continue; }   // a leaf: its own address
+            fn[n] = (uintptr_t)(img + f->BeginAddress);
+            void* hd = nullptr; DWORD64 fr = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, c.Rip, f, &c, &hd, &fr, nullptr);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ResumeThread(th);
+    return n;
+}
+// the heaviest call path (2026-12-01): from the outermost frame, always into the busiest callee, with each step's share
+// of all samples and any other callee over 4% at that step -- the exact chain, where the flat lists only rank functions
+static std::vector<std::vector<uintptr_t>> hpStacks;   // per report window, outermost first
+static void hpHotPath(int samples) {
+    if (hpStacks.size() < 20) return;
+    std::vector<const std::vector<uintptr_t>*> cur;
+    for (auto& v : hpStacks) cur.push_back(&v);
+    std::string out;
+    for (size_t d = 0; d < 40 && cur.size() * 100 >= (size_t)samples * 3; d++) {
+        std::unordered_map<uintptr_t, int> n;
+        for (auto* v : cur) if (v->size() > d) n[(*v)[d]]++;
+        if (n.empty()) break;
+        std::vector<std::pair<int, uintptr_t>> r;
+        for (auto& e : n) r.push_back({e.second, e.first});
+        std::sort(r.rbegin(), r.rend());
+        char b[64]; snprintf(b, sizeof b, "\n    %2zu %5.1f%% ", d, 100.0 * r[0].first / samples);
+        out += b + hpMod(r[0].second);
+        for (size_t k = 1; k < r.size() && k < 4; k++)
+            if (r[k].first * 100 >= samples * 4) { snprintf(b, sizeof b, "   | also %.1f%% ", 100.0 * r[k].first / samples); out += b + hpMod(r[k].second); }
+        uintptr_t pick = r[0].second;
+        std::vector<const std::vector<uintptr_t>*> nx;
+        for (auto* v : cur) if (v->size() > d && (*v)[d] == pick) nx.push_back(v);
+        cur.swap(nx);
+    }
+    MT_LOG("hitch profile: heaviest path (outermost first):%s", out.c_str());
+}
+static void hpReport(std::unordered_map<uintptr_t, int>& incl, std::unordered_map<uintptr_t, int>& self, int samples, double slowMs,
+                     std::map<std::pair<uintptr_t, uintptr_t>, int>& under, std::map<std::pair<uintptr_t, uintptr_t>, int>& callers, std::map<uintptr_t, int>& inF) {
+    auto top = [](std::unordered_map<uintptr_t, int>& m, size_t k) {
+        std::vector<std::pair<int, uintptr_t>> v;
+        for (auto& e : m) v.push_back({e.second, e.first});
+        std::sort(v.rbegin(), v.rend());
+        if (v.size() > k) v.resize(k);
+        return v;
+    };
+    std::string a, b;
+    for (auto& e : top(incl, 45)) a += "\n    " + std::to_string(100 * e.first / samples) + "% " + hpMod(e.second);
+    for (auto& e : top(self, 10)) b += "\n    " + std::to_string(100 * e.first / samples) + "% " + hpMod(e.second);
+    MT_LOG("hitch profile: %d samples in %.0f ms of slow frames; on the stack:%s\n  at the top:%s", samples, slowMs, a.c_str(), b.c_str());
+    for (uintptr_t f : hpFoci) {   // shares of ALL samples ("self" = in the function itself)
+        if (!inF[f]) continue;
+        auto list = [&](std::map<std::pair<uintptr_t, uintptr_t>, int>& m, size_t k) {
+            std::vector<std::pair<int, uintptr_t>> v;
+            for (auto& e : m) if (e.first.first == f) v.push_back({e.second, e.first.second});
+            std::sort(v.rbegin(), v.rend());
+            std::string c;
+            for (size_t i = 0; i < v.size() && i < k; i++)
+                c += "\n    " + std::to_string(1000 * v[i].first / samples / 10.0).substr(0, 4) + "% " + (v[i].second ? hpMod(v[i].second) : std::string("self"));
+            return c;
+        };
+        std::string u = list(under, 15), c = list(callers, 5);
+        MT_LOG("hitch profile: FOCUS %s on the stack in %.1f%% of samples; under it:%s\n  called from:%s", hpMod(f).c_str(), 100.0 * inF[f] / samples, u.c_str(), c.c_str());
+    }
+}
+// the cargo-list widgets' own C++ functions: where their vtables differ from UUserWidget's, so a profile frame can be named
+static void hpWidgetVtables() {
+    uintptr_t base = api->find_object("UserWidget", "Default__UserWidget", "/Script/UMG");
+    uintptr_t bv = base ? get<uintptr_t>(base) : 0;
+    for (const char* c : {"LoadedCargoListWidget", "LoadedCargoEntryWidget", "ControlPanelCargoListWidget"}) {
+        std::string cdo = std::string("Default__") + c;
+        uintptr_t o = api->find_object(c, cdo.c_str(), "/Script/MotorTown");
+        uintptr_t v = o ? get<uintptr_t>(o) : 0;
+        if (!v || !bv) { MT_LOG("hitch profile: %s not found", c); continue; }
+        std::string own;
+        for (int i = 0; i < 400; i++) {
+            uintptr_t f = get<uintptr_t>(v + 8ull * i), g = get<uintptr_t>(bv + 8ull * i);
+            if (!f) break;
+            if (f != g) own += " [" + std::to_string(i) + "]" + hpMod(f);
+        }
+        MT_LOG("hitch profile: %s vtable %s, its own functions:%s", c, hpMod(v).c_str(), own.c_str());
+    }
+}
+static DWORD WINAPI hitchThread(LPVOID) {
+    if (!api->wait_engine(INFINITE)) return 0;
+    hpWidgetVtables();
+    MT_LOG("hitch profile on: frames over %.0f ms are sampled every 2 ms, a report every 10 s", hitchMs);
+    std::unordered_map<uintptr_t, int> incl, self;
+    std::map<std::pair<uintptr_t, uintptr_t>, int> under, callers; std::map<uintptr_t, int> inF;
+    int samples = 0; double slowMs = 0; DWORD reportAt = GetTickCount();
+    HANDLE th = nullptr; DWORD thOf = 0;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    for (;;) {
+        if (api->stopping()) return 0;
+        Sleep(2);
+        DWORD tid = hpTid;
+        if (tid && tid != thOf) {
+            if (th) CloseHandle(th);
+            th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+            thOf = tid;
+        }
+        LARGE_INTEGER q; QueryPerformanceCounter(&q);
+        LONGLONG at = hpFrameAt;
+        double ms = at ? 1000.0 * (q.QuadPart - at) / f.QuadPart : 0;
+        if (th && ms > hitchMs && ms < 3000) {
+            uintptr_t fn[64];
+            int n = hpSample(th, fn);
+            if (n > 0) {
+                samples++; slowMs += 2;
+                if (hpStacks.size() < 8000) hpStacks.emplace_back(std::vector<uintptr_t>(std::make_reverse_iterator(fn + n), std::make_reverse_iterator(fn)));
+                self[fn[0]]++;
+                for (int i = 0; i < n; i++) {
+                    bool seen = false;   // a recursive function counts once per sample
+                    for (int j = 0; j < i && !seen; j++) seen = fn[j] == fn[i];
+                    if (!seen) incl[fn[i]]++;
+                }
+                for (uintptr_t f : hpFoci)
+                    for (int i = 0; i < n; i++)
+                        if (fn[i] == f) { inF[f]++; under[{f, i ? fn[i - 1] : 0}]++; callers[{f, i + 1 < n ? fn[i + 1] : 0}]++; break; }
+            }
+        }
+        if (GetTickCount() - reportAt >= 10000) {
+            reportAt = GetTickCount();
+            if (samples >= 20) { hpReport(incl, self, samples, slowMs, under, callers, inF); hpHotPath(samples); }
+            hpStacks.clear();
+            incl.clear(); self.clear(); under.clear(); callers.clear(); inF.clear(); samples = 0; slowMs = 0;
+        }
+    }
+}
 static void tick(void*) {
+    hpTid = GetCurrentThreadId();
     InterlockedExchange(&queued, 0);
     memoryWatch();
     if (InterlockedExchange(&censusWanted, 0)) census();
@@ -1417,6 +1693,7 @@ static void tick(void*) {
     if (t.ret == lastTime) return;
     lastTime = t.ret;
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    hpFrameAt = q.QuadPart;
     double dt = lastQpc.QuadPart ? double(q.QuadPart - lastQpc.QuadPart) / freq.QuadPart : 0;
     lastQpc = q;
     if (dt > 0 && dt < 3) { if (dt > worstDt) worstDt = dt; if (dt > 0.1) hitches++; }
@@ -1461,8 +1738,11 @@ static DWORD WINAPI leanThread(LPVOID) {
 static DWORD WINAPI run(LPVOID) {
     if (!api->wait_engine(INFINITE)) return 0;
     if (navCullOn && !dedicated) navcull::start();
+    if (iniInt(INI, L"Performance", L"CargoPlaceSkip", 1) != 0 && !dedicated) cargoPlaceOn = cargoplace::start();
     if (navSkipOn && !dedicated) navskip::start();
     if (miniHalfOn && !dedicated) minitick::start();
+    // 12-01: at the source (two spawn sites) when the patterns match, plus the 11-30 hiding pass
+    if (noIdleSmoke && !dedicated) { noSmokeSrc = nosmoke::start(); idlesmoke::vehicles = smokeVehicles; idlesmoke::playerAt = playerLoc; idlesmoke::start(); }   // the hiding pass stays as a backstop
     ksl = api->find_object("KismetSystemLibrary", "Default__KismetSystemLibrary", "/Script/Engine");
     fExec = api->find_object("Function", "ExecuteConsoleCommand", "KismetSystemLibrary");
     fRead = api->find_object("Function", "GetConsoleVariableFloatValue", "KismetSystemLibrary");
@@ -1511,10 +1791,15 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     slowCarMods = iniInt(INI, L"Performance", L"SlowCarMods", 1) != 0;
     navCullOn = iniInt(INI, L"Performance", L"MinimapRoadCull", 1) != 0;
     navSkipOn = iniInt(INI, L"Performance", L"MinimapNodeSkip", 1) != 0;
-    miniHalfOn = iniInt(INI, L"Performance", L"MinimapHalfRate", 1) != 0;
+    miniHalfOn = iniInt(INI, L"Performance", L"MinimapHalfRate", 0) != 0;
     autoCensus = iniInt(INI, L"Performance", L"AutoCensus", 0) != 0;
     symbolsWanted = iniInt(INI, L"Performance", L"Symbols", 0) != 0 || GetFileAttributesW(symbolsPath().c_str()) == INVALID_FILE_ATTRIBUTES;
     engineParallel = iniInt(INI, L"Performance", L"EngineParallel", 1) != 0 && !dedicated;
+    hidePanelMap = iniInt(INI, L"Performance", L"HidePanelMap", 0) != 0;
+    noIdleSmoke = iniInt(INI, L"Performance", L"NoIdleSmoke", 1) != 0;
+    { std::wstring v = iniGet(INI, L"Performance", L"CargoSeconds"); if (!v.empty()) cargoIv = (float)_wtof(v.c_str()); }
+    { std::wstring v = iniGet(INI, L"Performance", L"DashboardHz"); if (!v.empty()) dashIv = _wtof(v.c_str()) > 0 ? 1.0f / (float)_wtof(v.c_str()) : 0; }
+    { std::wstring v = iniGet(INI, L"Performance", L"RoadSideHz"); if (!v.empty() && _wtof(v.c_str()) > 0) roadSideIv = 1.0f / (float)_wtof(v.c_str()); }
     { std::wstring v = iniGet(INI, L"Performance", L"SlowCarModsSeconds"); if (!v.empty() && _wtof(v.c_str()) > 0) carModsIv = (float)_wtof(v.c_str()); }
     unseenOn = iniInt(INI, L"Performance", L"NearUnseenCars", 0) != 0;
     nearCm = 100.0f * iniInt(INI, L"Performance", L"UnseenNearMeters", 60);
@@ -1543,6 +1828,7 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
             if (eq != std::wstring::npos && eq > 0) startCvars.push_back({item.substr(0, eq), (float)_wtof(item.c_str() + eq + 1)});
         }
     }
+    lod4Meters = iniInt(INI, L"Performance", L"TrafficLOD4Meters", 120);
     gcSeconds = iniInt(INI, L"Performance", L"GCSeconds", 600);  // 2026-11-10: every ~61 s gave 200-400 ms frames each minute; at 600 one 154 ms frame in 10 min, memory flat
     parkedEngines = iniInt(INI, L"Performance", L"ParkedEngines", 0) != 0;  // 2026-11-26 the user: stopped cars woke up abruptly (wheels sunk, ships never active); the five vehicle savings are off by default
     leanMirrors = iniInt(INI, L"Performance", L"Mirrors", 1) != 0;       // mirrors off on cars nobody drives (+12%)
@@ -1583,6 +1869,15 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
         lean.push_back({L"p.ChaosSolverCollisionDefaultLinearSleepThreshold", 1});  // cm/s, a physical material's own default
         lean.push_back({L"p.Chaos.Solver.IslandGroups.ParallelMode", 1});
     }
+    hitchProfile = iniInt(INI, L"Performance", L"HitchProfile", 0) != 0;
+    { std::wstring v = iniGet(INI, L"Performance", L"HitchMs"); if (!v.empty()) hitchMs = _wtof(v.c_str()); }
+    { std::wstring v = iniGet(INI, L"Performance", L"ProfileFocus"); for (size_t a = 0; a < v.size();) {
+        size_t b = v.find(L',', a); if (b == std::wstring::npos) b = v.size();
+        uintptr_t o = wcstoull(v.substr(a, b - a).c_str(), nullptr, 16);
+        if (o) hpFoci.push_back((uintptr_t)GetModuleHandleW(nullptr) + o);
+        a = b + 1;
+    } }
+    if (hitchProfile) CloseHandle(CreateThread(nullptr, 0, hitchThread, nullptr, 0, nullptr));
     CloseHandle(CreateThread(nullptr, 0, run, nullptr, 0, nullptr));
     return 0;
 }
