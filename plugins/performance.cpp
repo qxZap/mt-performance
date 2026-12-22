@@ -1,4 +1,4 @@
-﻿// Performance -- a frame-rate governor, as plugins\mt_plugin_Performance.dll.
+﻿// Performance Town -- a frame-rate governor, as plugins\mt_plugin_PerformanceTown.dll (was mt_plugin_Performance.dll until 12-18).
 //
 // Measures the game-thread frame rate and, when it stays under TargetFPS, steps render settings
 // down one at a time: screen percentage first (TSR upscales it back), then shadows, view distance,
@@ -8,7 +8,7 @@
 //
 // Ctrl+<Hotkey> (F7) switches it off and on, putting the original values back when off, and logs
 // the mean fps of the last 10 s of the state it leaves -- the A/B test. Settings:
-// plugins\performance.ini, [General] Disabled, [Performance] TargetFPS, MinScreenPercentage,
+// plugins\performance_town.ini (was performance.ini), [General] Disabled, [Performance] TargetFPS, MinScreenPercentage,
 // Governor (0 = screen percentage only), Hotkey. Every CPU saving below is its own switch (1 on, 0 off):
 //   Lighting (+GI), Physics, GCSeconds (0 = the game's own), LeanWorld (master for the rest), Mirrors, ParkedEngines,
 //   DespawnTimers, ParkedWheels (0 / 1 beyond ParkedWheelsMeters / 2 all; WheelsSinkCm), ParkedCars, FarCarsAsleep
@@ -18,7 +18,7 @@
 // Lean lighting ([Performance] Lighting, 1 by default): Motor Town turns Lumen on at every GI quality, Low included
 // (its DefaultScalability sets r.Lumen.DiffuseIndirect.Allow=1 at GI 0 and 1), and with Nanite off its shadows are
 // virtual shadow maps over plain meshes -- the dear way. While the plugin is on: GI -> screen space (GI=2, 0 = none),
-// reflections -> screen space, shadows -> cascaded. Its look is flat colours, so these cost it little; Ctrl+<Hotkey>
+// reflections -> screen space (shadows stay the game's since 12-18). Its look is flat colours, so these cost it little; Ctrl+<Hotkey>
 // puts the game's own back and logs the fps of each state.
 //
 // Physics ([Performance] Physics): lets resting bodies sleep and the solver run in parallel; see the ini read.
@@ -53,8 +53,21 @@ static bool navCullOn = true;   // [Performance] MinimapRoadCull (perf_navcull.h
 
 using namespace mt;
 
-static const wchar_t* INI = L"performance.ini";
+static const wchar_t* INI = L"performance_town.ini";
 static double target;
+// TargetFPS=0 (the default since 12-15): the monitor's refresh rate, or the game's frame cap (t.MaxFPS, 0 = none) when
+// that is lower, at most 144 and at least 30. The user: most players have 140-144 Hz screens, 60 would leave frames
+// on the table. A step that gains nothing is undone, so a CPU-bound PC is not made to look worse chasing it.
+// shortcut: untested on a 144 Hz screen at the time of writing; the 17:00 test (12-15) is for it.
+static bool autoTarget;
+static double autoFps(float cap) {
+    double t = 144;
+    DEVMODEW dm{}; dm.dmSize = sizeof dm;
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1 && dm.dmDisplayFrequency < t) t = dm.dmDisplayFrequency;
+    if (cap >= 20 && cap < t) t = cap;
+    if (t < 30) t = 30;
+    return t;
+}
 static int hotkey;  // a virtual-key code; Ctrl+<it> switches lean world off/on
 static std::string hotkeyName;
 static uintptr_t ksl, fExec, fRead, statics, fTime;
@@ -636,6 +649,10 @@ static void second(double fps) {
             wchar_t c[160]; swprintf(c, 160, L"%ls %g", k.c_str(), v); exec(c);
             MT_LOG("start cvar %ls = %g (reads %g)", k.c_str(), v, readCvar(k.c_str()));
         }
+    }
+    if (autoTarget && inWorld % 10 == 1) {   // the player may change the game's frame cap or the monitor while playing
+        double t = autoFps(readCvar(L"t.MaxFPS"));
+        if (t != target) { MT_LOG("target %g -> %g fps (auto: the monitor's refresh rate or the game's frame cap, at most 144)", target, t); target = t; }
     }
     // [Performance] LogCvars="name;name" (2026-11-30): their values, 10 s into a world and every 2 min after
     static std::wstring logCvars = iniGet(INI, L"Performance", L"LogCvars");
@@ -1773,8 +1790,18 @@ static DWORD WINAPI run(LPVOID) {
 extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     { wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH); dedicated = wcsstr(exe, L"MotorTownServer") != nullptr; }
     if (!attach(a)) return 1;
+    // renamed 12-18: the old dll loads first (alphabetical) and would patch the same code twice
+    if (HMODULE m = GetModuleHandleW(L"mt_plugin_Performance.dll")) {
+        wchar_t p[MAX_PATH] = {}; GetModuleFileNameW(m, p, MAX_PATH);
+        bool moved = MoveFileExW(p, (std::wstring(p) + L".old").c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+        MT_LOG("the old mt_plugin_Performance.dll is running: Performance Town stays off this time (old dll %s, restart the game)", moved ? "renamed to .old" : "could not be renamed, delete it");
+        return 0;
+    }
+    if (GetFileAttributesW(iniPath(INI).c_str()) == INVALID_FILE_ATTRIBUTES)
+        MoveFileW(iniPath(L"performance.ini").c_str(), iniPath(INI).c_str());   // keep the player's settings
     if (iniDisabled(INI)) return 0;
-    target = iniNum(INI, L"Performance", L"TargetFPS", 60);
+    target = iniNum(INI, L"Performance", L"TargetFPS", 0);   // 0 = auto (12-15, the user: plug and play, nobody tunes it)
+    autoTarget = target <= 0;
     int minSp = iniInt(INI, L"Performance", L"MinScreenPercentage", 70);
     bool governor = iniInt(INI, L"Performance", L"Governor", 1) != 0;
     // Ctrl+Delete by default (11-24: Ctrl+F7 is bound in the game). "Delete", or 1-12 for Ctrl+F<n> as before.
@@ -1783,6 +1810,7 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     int fn = _wtoi(hk.c_str());
     if (fn >= 1 && fn <= 12) { hotkey = VK_F1 + fn - 1; hotkeyName = "F" + std::to_string(fn); }
     else { hotkey = VK_DELETE; hotkeyName = "Delete"; }
+    if (autoTarget) target = autoFps(0);
     if (target < 10) target = 10;
     benchMode = iniInt(INI, L"Performance", L"Bench", 0) != 0;
     leanWorld = iniInt(INI, L"Performance", L"LeanWorld", 1) != 0;
@@ -1849,16 +1877,16 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     if (minSp < 100) steps.push_back({L"r.ScreenPercentage", (float)minSp});
     if (governor) {
         static const Step rest[] = {
-            {L"r.Shadow.DistanceScale", 0.6f}, {L"r.Shadow.MaxCSMResolution", 1024}, {L"r.Shadow.CSM.MaxCascades", 2},
+            // no shadow steps at all: shortened far shadows looked too buggy (12-17), the rest suspected of flicker (12-18)
             {L"r.ViewDistanceScale", 0.6f}, {L"foliage.DensityScale", 0.4f}, {L"grass.densityScale", 0.3f},
             {L"r.VolumetricFog.GridPixelSize", 16}, {L"r.SSR.Quality", 1},
-            {L"r.Shadow.DistanceScale", 0.4f}, {L"r.ViewDistanceScale", 0.45f}};
+            {L"r.ViewDistanceScale", 0.45f}};
         steps.insert(steps.end(), std::begin(rest), std::end(rest));
     }
     for (auto& s : steps) knobs[s.key] = {};
     if (iniInt(INI, L"Performance", L"Lighting", 1)) {
         int gi = iniInt(INI, L"Performance", L"GI", 2);  // r.DynamicGlobalIlluminationMethod: 0 none, 1 Lumen, 2 screen space
-        lean = {{L"r.DynamicGlobalIlluminationMethod", (float)gi}, {L"r.ReflectionMethod", 2}, {L"r.Shadow.Virtual.Enable", 0}};
+        lean = {{L"r.DynamicGlobalIlluminationMethod", (float)gi}, {L"r.ReflectionMethod", 2}};   // shadows left to the game (12-18)
     }
     // Physics ([Performance] Physics, 1; an experiment, 2026-11-10): the game's DefaultEngine.ini sets the sleep
     // threshold to 0, so no parked car, trailer or cargo ever stops simulating, and runs the solver's island groups

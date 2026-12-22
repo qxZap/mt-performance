@@ -1,7 +1,7 @@
 // Minimap road-node walk skip ([Performance] MinimapNodeSkip) -- 2026-11-28.
 //
 // After drawing the roads, the minimap's navigation paint (exe+597f540, 2026-11-16 exe) walks every node of the road
-// graph -- MotorTownNavigation+0x3d0: 36,317 nodes of 0xb0 bytes, ~6.4 MB -- and draws a node's links only if bit 3 of
+// graph -- MotorTownNavigation+0x3d0 (+0x438 in 0.7.21): 36,317 nodes of 0xb0 bytes, ~6.4 MB -- and draws a node's links only if bit 3 of
 // its flag word (node+0x7c) is set. In the city no node has it (nav_probe 11-28), so the walk draws nothing. The
 // loop's entry (cmp r13,r12; je exit -- r15 the graph) jumps to a stub that records the graph and leaves the loop
 // while a check, every 250 ms on its own thread, has found no flagged node in that same graph; a flagged node brings
@@ -16,10 +16,10 @@
 namespace navskip {
 using namespace mt;
 
-// mov r15,[r14+3D0h]; mov r13,[r15+10h]; movsxd rax,[r15+18h]; imul r12,rax,0B0h; add r12,r13; mov [rbp-68h],r12;
+// mov r15,[r14+438h]; mov r13,[r15+10h]; movsxd rax,[r15+18h]; imul r12,rax,0B0h; add r12,r13; mov [rsp+78h],r12;
 // cmp r13,r12; je exit
-static const char* SIG = "4D 8B BE D0 03 00 00 4D 8B 6F 10 49 63 47 18 4C 69 E0 B0 00 00 00 4D 03 E5 4C 89 65 98 4D 3B EC 0F 84 ?? ?? ?? ??";
-static const int AT = 0x1d;   // the cmp r13,r12
+static const char* SIG = "4D 8B BE 38 04 00 00 4D 8B 6F 10 49 63 47 18 4C 69 E0 B0 00 00 00 4D 03 E5 4C 89 64 24 78 4D 3B EC 0F 84 ?? ?? ?? ??";
+static const int AT = 0x1e;   // the cmp r13,r12
 struct Shared { volatile uintptr_t graph, skipFor; volatile uint8_t skip; };
 static Shared* g_sh;
 

@@ -25,7 +25,7 @@ extern "C" int __fastcall mtNavCull(int n, uintptr_t road, uintptr_t crsp, uintp
     g_seen++;
     if (n <= 0 || oBounds < 0) return n;
     __try {
-        uintptr_t widget = *(uintptr_t*)(crsp + 0x70);
+        uintptr_t widget = *(uintptr_t*)(crbp - 0x78);  // 0.7.21 (was rsp+70h, now the road iterator)
         double ox = *(double*)(widget + 0x4a0), oy = *(double*)(widget + 0x4a8);
         float scale = *(float*)(crsp + 0x68);
         double sx = *(double*)(crbp + 0x50), sy = *(double*)(crbp + 0x58);
@@ -47,6 +47,9 @@ static uint8_t* nearBlock(uintptr_t base) {
 
 // mov byte [rsp+60h],0; mov rcx,r14; call <point count>; mov r13d,eax; test rdi,rdi; je ...
 static const char* SIG = "C6 44 24 60 00 49 8B CE E8 ?? ?? ?? ?? 44 8B E8 48 85 FF 0F 84 ?? ?? ?? ??";
+// the segment test after the loop: mov r13,[rbp-78h] (the widget); movsd xmm6,[rdi+10h]; movsd xmm7,[rdi+18h];
+// movsxd rbx,[rsp+58h]; movss xmm0,[rsp+68h] (the scale); subsd xmm6,[r13+4A0h] -- the frame slots mtNavCull reads
+static const char* FRAME = "4C 8B 6D 88 F2 0F 10 77 10 F2 0F 10 7F 18 48 63 5C 24 58 F3 0F 10 44 24 68 F2 41 0F 5C B5 A0 04 00 00";
 
 inline void start() {
     if (api->size < offsetof(MtApi, module_base) + sizeof(void*) || !api->patch_bytes || !api->module_base) return;
@@ -55,6 +58,7 @@ inline void start() {
     if (oBounds < 0) { MT_LOG("minimap road cull: MotorTownRoad.SplineBounds not found -- off"); return; }
     auto hits = find_sig(SIG);
     if (hits.size() != 1) { MT_LOG("minimap road cull: pattern matched %d times, not once -- off (a game update?)", (int)hits.size()); return; }
+    if (find_sig(FRAME).size() != 1) { MT_LOG("minimap road cull: the paint's frame changed -- off"); return; }
     uintptr_t call = hits[0] + 8;
     int32_t rel; if (!rd(call + 1, &rel, 4)) return;
     g_orig = (CountFn)(call + 5 + rel);

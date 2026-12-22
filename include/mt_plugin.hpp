@@ -54,12 +54,15 @@ inline int ownFaultOnly(unsigned code, EXCEPTION_POINTERS* ep) {
     return m == (HMODULE)&__ImageBase ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
 }
 
-// A loaded asset kept for the session (loader v7 keep(): AddToRoot), so a GC never frees it under the components using
-// it. Older loaders: nothing done. Returns o.
+// A loaded asset kept for the session (loader v9 keep(): AddToRoot), so a GC never frees it under the components using
+// it. Older loaders, or a game update that moved the engine's function: not kept. Returns o either way: where a freed
+// pointer would crash, cache it only if kept(o).
 inline uintptr_t rooted(uintptr_t o) {
     if (o && api->size >= offsetof(MtApi, keep) + sizeof(void*) && api->keep) api->keep(o);
     return o;
 }
+// True only when o is really rooted. A v7/v8 loader answers 1 too, for a bit the GC ignores: hence the version.
+inline bool kept(uintptr_t o) { return o && api->version >= MT_KEEP_ROOTS_VERSION && api->keep && api->keep(o); }
 inline bool isCDO(uintptr_t o) { return (get<uint32_t>(o + L().obj_flags) & 0x10) != 0; }  // RF_ClassDefaultObject
 inline std::string objName(uintptr_t o) { return name(get<uint32_t>(o + L().obj_name)); }
 inline int off(uintptr_t cls, const char* n) { return api->field_offset(cls, n); }

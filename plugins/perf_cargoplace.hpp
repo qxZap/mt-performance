@@ -54,20 +54,21 @@ extern "C" int __fastcall mtCargoInPlace(uintptr_t cargo, const double* loc, con
 }
 
 // 12-01, server side (the user: "just calculate the position for the new one"). Before the multicast, the cargo space's
-// own loop (exe+5a58a50) does the same to every cargo: teleport (39c3390), then 554e5e0 (physics mode "loaded":
-// 5531f10 1,3) and on a ship-type space also 554d360 (cargo update 5639bc0, physics off/on, AttachToActor to the
-// space's owner). Profile 12-01 11:13: ~55% of a loading burst. A cargo already at its target AND attached went through
-// exactly this when it was loaded, so it skips all three. Branch 1 (only 554e5e0) also needs the mode bytes it would set.
-// shortcut: +599/+2fa/+608 (in SIG_SRV) and +4c4/+4c5 (byte-checked in 5531f10) are hardcoded; a game update that moves
-// them makes the pattern or the byte check fail and this part stays off -- re-read 5a58a50's loop then.
+// own loop does the same to every cargo: teleport, then on a ship-type space (+599h) detach, physics off/on, cargo update
+// and attach again to the space's owner. Profile 12-01 11:13: ~55% of a loading burst. A cargo already at its target AND
+// attached went through exactly this when it was loaded, so it skips all of it.
+// 0.7.21 rewrote the loop (exe+6100a80, teleport at 6100d8a): on a plain space it now detaches the cargo and leaves it so
+// (5aee430), so those are never skipped, only the ship-type ones (5aee430 + 5aecd70).
+// shortcut: +599/+30a/+628 are hardcoded, and all three are in SIG_SRV: a game update that moves them makes the pattern
+// fail and this part stays off -- re-read the loop then.
 static int oAttachParent = -1;
 static volatile long long g_srvPlaced, g_srvSkipped;
 extern "C" int __fastcall mtCargoSettled(uintptr_t cargo, const double* loc, const double* quat, uintptr_t space) {
     __try {
         uintptr_t root = get<uintptr_t>(cargo + oRoot);
         if (root && get<uintptr_t>(root + oAttachParent) && inPlace(cargo, loc, quat)) {
-            bool onlyMode = !get<uint8_t>(space + 0x599) && !get<uint8_t>(cargo + 0x2fa) && !get<uintptr_t>(cargo + 0x608);
-            if (!onlyMode || (get<uint8_t>(cargo + 0x4c4) == 1 && get<uint8_t>(cargo + 0x4c5) == 3)) { g_srvSkipped++; return 1; }
+            bool ship = get<uint8_t>(space + 0x599) || get<uint8_t>(cargo + 0x30a) || get<uintptr_t>(cargo + 0x628);
+            if (ship) { g_srvSkipped++; return 1; }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { g_bad++; }
     g_srvPlaced++;
@@ -80,12 +81,14 @@ static uint8_t* nearBlock(uintptr_t base) {
     return nullptr;
 }
 
-// movsd [rsp+40h],xmm10; call SetActorLocationAndRotation; mov rcx,rsi; call <cargo update>; mov rax,[rsi+300h]; test rax,rax; je <next>
-static const char* SIG = "F2 44 0F 11 54 24 40 E8 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ?? 48 8B 86 00 03 00 00 48 85 C0 74 ??";
+// movsd [rsp+40h],xmm10; call SetActorLocationAndRotation; mov rcx,rsi; call <cargo update>; mov rax,[rsi+310h]; test rax,rax; je <next>
+static const char* SIG = "F2 44 0F 11 54 24 40 E8 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ?? 48 8B 86 10 03 00 00 48 85 C0 74 ??";
 
-// movsd [rbp-60h],xmm8; call SetActorLocationAndRotation; cmp byte [rdi+599h],0; jne; cmp byte [rbx+2FAh],0; jne;
-// cmp qword [rbx+608h],0; jne; mov rcx,rbx; call 554e5e0; jmp <next cargo>   (the offsets the check reads are in it)
-static const char* SIG_SRV = "F2 44 0F 11 45 A0 E8 ?? ?? ?? ?? 80 BF 99 05 00 00 00 75 1D 80 BB FA 02 00 00 00 75 14 48 83 BB 08 06 00 00 00 75 0A 48 8B CB E8 ?? ?? ?? ?? EB 10";
+// movsd [rbp-70h],xmm14; call SetActorLocationAndRotation; cmp byte [rdi+599h],0; jne; cmp byte [rbx+30Ah],0; jne;
+// cmp qword [rbx+628h],0; jne; xor edx,edx; mov rcx,rbx; call 5aee430; jmp <next>; mov dl,1; mov rcx,rbx; call 5aee430;
+// xor edx,edx; mov rcx,rbx; call 5aecd70; <next>
+static const char* SIG_SRV = "F2 44 0F 11 75 90 E8 ?? ?? ?? ?? 80 BF 99 05 00 00 00 75 1F 80 BB 0A 03 00 00 00 75 16 48 83 BB 28 06 00 00 00 75 0C "
+                             "33 D2 48 8B CB E8 ?? ?? ?? ?? EB 14 B2 01 48 8B CB E8 ?? ?? ?? ?? 33 D2 48 8B CB E8 ?? ?? ?? ??";
 static void server(uint8_t* p) {
     uintptr_t cScene = api->find_object("Class", "SceneComponent", "/Script/Engine");
     oAttachParent = cScene ? off(cScene, "AttachParent") : -1;
@@ -94,17 +97,7 @@ static void server(uint8_t* p) {
     if (hits.size() != 1) { MT_LOG("cargo place skip (server loop): pattern matched %d times, not once -- off", (int)hits.size()); return; }
     uintptr_t h = hits[0], call = h + 6;
     int32_t rel; if (!rd(call + 1, &rel, 4)) return;
-    uintptr_t orig = call + 5 + rel, next = h + 0x31 + 0x10;
-    // the mode bytes (+4c4/+4c5) belong to 5531f10: 554e5e0 ends in "jmp 5531f10", which writes them at +2a / +3a
-    if (!rd(h + 0x2a + 1, &rel, 4)) return;
-    uintptr_t fMode = h + 0x2a + 5 + rel; uint8_t b[5];
-    if (!rd(fMode + 0x32, b, 5) || b[0] != 0xE9) { MT_LOG("cargo place skip (server loop): mode function not as expected -- off"); return; }
-    memcpy(&rel, b + 1, 4); uintptr_t f5531 = fMode + 0x32 + 5 + rel;
-    static const uint8_t w1[] = {0x88, 0x91, 0xC4, 0x04, 0x00, 0x00}, w2[] = {0x44, 0x88, 0xB1, 0xC5, 0x04, 0x00, 0x00};
-    uint8_t c1[6], c2[7];
-    if (!rd(f5531 + 0x2a, c1, 6) || !rd(f5531 + 0x3a, c2, 7) || memcmp(c1, w1, 6) || memcmp(c2, w2, 7)) {
-        MT_LOG("cargo place skip (server loop): physics mode fields moved -- off"); return;
-    }
+    uintptr_t orig = call + 5 + rel, next = h + 0x47;
     uint8_t* s = p;
     auto put = [&](std::initializer_list<uint8_t> x) { for (uint8_t y : x) *p++ = y; };
     auto put64 = [&](uintptr_t v) { memcpy(p, &v, 8); p += 8; };

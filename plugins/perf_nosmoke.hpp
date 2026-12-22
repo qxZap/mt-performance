@@ -45,8 +45,9 @@ static uint8_t* nearBlock(uintptr_t base) {
     return nullptr;
 }
 
-// comiss xmm10,[rip+x]; jb skip; mov rax,[rdi]; mov rcx,rdi; call [rax+198h]; test rax,rax; je ...
-static const char* SIG = "44 0F 2F 15 ?? ?? ?? ?? 0F 82 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 90 98 01 00 00 48 85 C0 0F 84 ?? ?? ?? ??";
+// comiss xmm10,[rip+x]; jb skip; mov rcx,rdi; call <get>; test rax,rax; je ...; mov rcx,[rax+9C8h] -- 0.7.21 (exe+5d42bcb;
+// up to 0.7.20 the call was a virtual one, [rax+198h]). Same stack frame and saved rsi as before.
+static const char* SIG = "44 0F 2F 15 ?? ?? ?? ?? 0F 82 ?? ?? ?? ?? 48 8B CF E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B 88 C8 09 00 00";
 
 // 12-01, second site: the ferry smoke kept coming. MTVehicle::Tick (exe+5afd760, rbx = the vehicle) calls the surface
 // particle spawner (exe+57684c0: FX.WheelSurfaceParticles, +0x200, by the wheel's surface -- asphalt/metal give
@@ -97,9 +98,10 @@ inline bool start() {
     if (!cVeh || oCtl < 0) { MT_LOG("no idle smoke (source): classes not found -- off"); return false; }
     auto hits = find_sig(SIG);
     if (hits.size() != 1) { MT_LOG("no idle smoke (source): pattern matched %d times, not once -- the hiding pass instead", (int)hits.size()); return false; }
-    uintptr_t at = hits[0] + 8;                       // the jb (6 bytes) + the 12 bytes of the world call = 18 bytes moved
+    uintptr_t at = hits[0] + 8;                       // the jb (6 bytes) + mov rcx,rdi (3) + the call (5) = 14 bytes moved
     int32_t rel; if (!rd(at + 2, &rel, 4)) return false;
-    uintptr_t skip = at + 6 + rel, back = at + 18;
+    int32_t getRel; if (!rd(at + 10, &getRel, 4)) return false;
+    uintptr_t skip = at + 6 + rel, back = at + 14, getter = back + getRel;
     uint8_t* s = nearBlock(api->module_base());
     if (!s) { MT_LOG("no idle smoke (source): no memory by the exe -- off"); return false; }
     uint8_t* p = s;
@@ -116,10 +118,10 @@ inline bool start() {
     put({0x48, 0x83, 0xC4, 0x20});                    // add rsp,20h
     put({0x84, 0xC0});                                // test al,al
     put({0x0F, 0x84}); rel32(skip);                   // jz skip
-    put({0x48, 0x8B, 0x07, 0x48, 0x8B, 0xCF, 0xFF, 0x90, 0x98, 0x01, 0x00, 0x00});   // the moved world call
+    put({0x48, 0x8B, 0xCF, 0xE8}); rel32(getter);     // the moved call
     put({0xE9}); rel32(back);                         // jmp back (test rax,rax)
     FlushInstructionCache(GetCurrentProcess(), s, p - s);
-    uint8_t j[18]; memset(j, 0x90, sizeof j);
+    uint8_t j[14]; memset(j, 0x90, sizeof j);
     j[0] = 0xE9; int32_t r = (int32_t)((intptr_t)s - (intptr_t)(at + 5)); memcpy(j + 1, &r, 4);
     if (!api->patch_bytes(at, j, sizeof j)) { MT_LOG("no idle smoke (source): patch failed -- off"); return false; }
     MT_LOG("no idle smoke (source): on (exe+%llx): vehicles nobody drives spawn no tire smoke", (unsigned long long)(at - api->module_base()));
