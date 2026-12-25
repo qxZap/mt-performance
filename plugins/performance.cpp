@@ -15,7 +15,7 @@
 //   (FarMeters), SlowWidgets, SlowMarkers, FarLogic (FarLogicMeters), SlowCarMods, NearUnseenCars (UnseenNearMeters), AnimDistance,
 //   OwnMirrors (OwnMirrorsHz).
 //
-// Lean lighting ([Performance] Lighting, 1 by default): Motor Town turns Lumen on at every GI quality, Low included
+// Lean lighting ([Performance] Lighting, 0 by default since 12-25): Motor Town turns Lumen on at every GI quality, Low included
 // (its DefaultScalability sets r.Lumen.DiffuseIndirect.Allow=1 at GI 0 and 1), and with Nanite off its shadows are
 // virtual shadow maps over plain meshes -- the dear way. While the plugin is on: GI -> screen space (GI=2, 0 = none),
 // reflections -> screen space (shadows stay the game's since 12-18). Its look is flat colours, so these cost it little; Ctrl+<Hotkey>
@@ -45,7 +45,13 @@
 #include "perf_smoke.hpp"
 #include "perf_nosmoke.hpp"
 #include "perf_cargoplace.hpp"
+#include "perf_cargostack.hpp"
+#include "perf_cargofill.hpp"
+#include "map_join.hpp"
+namespace perftown {   // Boater Town links this file in too: its generic struct names must not meet the boats code's
 static bool cargoPlaceOn;   // [Performance] CargoPlaceSkip
+static bool cargoStackOn;   // [Performance] CargoStackSkip
+static bool cargoFillOn;    // [Performance] CargoFillMs
 static bool noSmokeSrc;   // the source fix for idle tire smoke is in
 static bool miniHalfOn = false; // [Performance] MinimapHalfRate (perf_minitick.hpp, 2026-11-29; off since 11-30: icons jitter at low fps, boats)
 static bool navSkipOn = true;   // [Performance] MinimapNodeSkip (perf_navskip.hpp, 2026-11-28)
@@ -574,6 +580,12 @@ static int lod4Meters = 120;
 // threads). Both 0 in this build. A/B a session each, 4 pairs at the city save: +2.0 / +1.2 / +4.5 / +3.0 fps; a 20-min
 // soak with them on: 98.3 fps mean, no crash. Off: the engine's defaults are left alone.
 static bool engineParallel = true;
+// OpenJoin ([Performance], 1; 2026-12-23): differing mods do not end a connection. As a host or dedicated server a
+// player's extra map cells are ignored instead of closing (net.SkipMissingLevelDisconnect); as a client a blueprint a mod
+// changed on one side only does not disconnect (net.IgnoreNetworkChecksumMismatch), and the island's cells are not
+// reported to a server without it (map_join.hpp). An actor whose assets are missing the engine skips by itself. The
+// server's own GameDataValidation rules are not touched.
+static bool openJoin = true;
 struct CvItem { std::wstring key; float v, orig; std::vector<double> gain; };
 static std::vector<CvItem> cvItems;
 static int cvPos = -1, cvSec = 0, cvRounds = 2;
@@ -635,6 +647,8 @@ static void second(double fps) {
     if (navCullOn && inWorld > 0 && inWorld % 60 == 0) navcull::report();
     if (noSmokeSrc && inWorld > 0 && inWorld % 10 == 0) nosmoke::report();
     if (cargoPlaceOn && inWorld > 0 && inWorld % 10 == 0) cargoplace::report();
+    if (cargoStackOn && inWorld > 0 && inWorld % 10 == 0) cargostack::report();
+    if (cargoFillOn && inWorld > 0 && inWorld % 10 == 0) cargofill::report();
     static bool startDone;
     if (!startDone && inWorld >= 5 && (!startCvars.empty() || engineParallel || lod4Meters > 0)) {
         startDone = true;
@@ -1007,7 +1021,18 @@ static void leanScan() {
                     toldOrphans++;
                     std::string chain = objName(classOf(c.o));
                     for (uintptr_t q = owner; q && chain.size() < 300; q = outerOf(q)) chain += " <- " + objName(classOf(q)) + "(" + objName(q) + ")";
-                    MT_LOG("lean world: mirror component with no vehicle above it: %s", chain.c_str());
+                    // Whose is it, and does it draw? Bit 0 of the flags byte is bCaptureEveryFrame, bit 1 bCaptureOnMovement.
+                    static int oEvery = cCap ? off(cCap, "bCaptureEveryFrame") : -1, oTex = cCap ? off(cCap, "TextureTarget") : -1;
+                    static int oSmc = off(api->find_object("Class", "StaticMeshActor", "/Script/Engine"), "StaticMeshComponent");
+                    static int oMesh = off(api->find_object("Class", "StaticMeshComponent", "/Script/Engine"), "StaticMesh");
+                    bool cap = cCap && api->is_a(classOf(c.o), cCap);
+                    uintptr_t tex = cap && oTex >= 0 ? get<uintptr_t>(c.o + oTex) : 0, mesh = 0;
+                    if (oSmc >= 0 && oMesh >= 0 && objName(classOf(owner)) == "StaticMeshActor")
+                        if (uintptr_t m = get<uintptr_t>(owner + oSmc)) mesh = get<uintptr_t>(m + oMesh);
+                    double pos[3] = {0, 0, 0};
+                    if (api->is_a(classOf(owner), cActorT)) locOf(owner, pos);
+                    MT_LOG("lean world: mirror component with no vehicle above it: %s | capture flags %02x, target %s, mesh %s, at %.0f %.0f %.0f", chain.c_str(),
+                        cap && oEvery >= 0 ? get<uint8_t>(c.o + oEvery) : 0, tex ? objName(tex).c_str() : "none", mesh ? objName(mesh).c_str() : "none", pos[0], pos[1], pos[2]);
                 }
             }
         }
@@ -1678,6 +1703,11 @@ static void tick(void*) {
     }
     if (!started) {
         readOriginals(); applyLean(true); started = true;
+        if (openJoin) {
+            exec(L"net.SkipMissingLevelDisconnect 1"); exec(L"net.IgnoreNetworkChecksumMismatch 1");
+            MT_LOG("open join: extra map cells %s, changed blueprints %s", readCvar(L"net.SkipMissingLevelDisconnect") == 1 ? "tolerated" : "DID NOT TAKE",
+                   readCvar(L"net.IgnoreNetworkChecksumMismatch") == 1 ? "tolerated" : "DID NOT TAKE");
+        }
         // [Performance] GCSeconds (600; 0 = the game's own 61): the 200-400 ms hitches every minute or two look like garbage
         // collection over ~680k objects; running it less often is the safe test (incremental reachability is not:
         // game code written without write barriers can have live objects freed under it).
@@ -1747,7 +1777,9 @@ static bool pcAlive() {
 static DWORD WINAPI leanThread(LPVOID) {
     for (;;) {
         if (api->stopping()) return 0;   // the game is closing: this thread ends with it
-        if (leanWorld && api->game_thread_ready()) leanScan();
+        // 12-24: a bad_alloc in the scan (std::terminate on this thread took the game) skips one pass; the lists swap
+        // in only at the scan's end, so nothing is half-built
+        if (leanWorld && api->game_thread_ready()) try { leanScan(); } catch (const std::exception& e) { MT_LOG("lean world: scan skipped (%s)", e.what()); }
         Sleep(5000);
     }
 }
@@ -1756,10 +1788,13 @@ static DWORD WINAPI run(LPVOID) {
     if (!api->wait_engine(INFINITE)) return 0;
     if (navCullOn && !dedicated) navcull::start();
     if (iniInt(INI, L"Performance", L"CargoPlaceSkip", 1) != 0 && !dedicated) cargoPlaceOn = cargoplace::start();
+    if (iniInt(INI, L"Performance", L"CargoStackSkip", 1) != 0 && !dedicated) cargoStackOn = cargostack::start();
+    { int ms = iniInt(INI, L"Performance", L"CargoFillMs", 4); if (!dedicated) cargoFillOn = cargofill::start(ms); }
     if (navSkipOn && !dedicated) navskip::start();
     if (miniHalfOn && !dedicated) minitick::start();
     // 12-01: at the source (two spawn sites) when the patterns match, plus the 11-30 hiding pass
     if (noIdleSmoke && !dedicated) { noSmokeSrc = nosmoke::start(); idlesmoke::vehicles = smokeVehicles; idlesmoke::playerAt = playerLoc; idlesmoke::start(); }   // the hiding pass stays as a backstop
+    bool cellsOn = openJoin && mapjoin::start();
     ksl = api->find_object("KismetSystemLibrary", "Default__KismetSystemLibrary", "/Script/Engine");
     fExec = api->find_object("Function", "ExecuteConsoleCommand", "KismetSystemLibrary");
     fRead = api->find_object("Function", "GetConsoleVariableFloatValue", "KismetSystemLibrary");
@@ -1775,6 +1810,8 @@ static DWORD WINAPI run(LPVOID) {
         if (api->stopping()) return 0;   // the game is closing: this thread ends with it
         DWORD now = GetTickCount();
         if (now - findAt >= 3000 && api->game_thread_ready() && !pcAlive()) { pc = findPc(); findAt = now; }
+        static DWORD cellsAt;
+        if (cellsOn && now - cellsAt >= 1000) { cellsAt = now; if (!mapjoin::held.empty()) api->run_on_game_thread(mapjoin::check, nullptr); }
         bool k = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(hotkey) & 0x8000);
         if (k && !down) InterlockedExchange(&toggle, 1);
         down = k;
@@ -1787,9 +1824,20 @@ static DWORD WINAPI run(LPVOID) {
     }
 }
 
+#ifdef PERFORMANCE_PART   // built into mt_plugin_BoaterTown.dll (23 Dec 2026, the user): sea.cpp calls this
+extern "C" int PerformanceTownInit(const MtApi* a) {
+#else
 extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
+#endif
     { wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH); dedicated = wcsstr(exe, L"MotorTownServer") != nullptr; }
     if (!attach(a)) return 1;
+#ifdef PERFORMANCE_PART
+    // The file, not a mutex: Boater Town loads first (alphabetical), and a Performance Town from before today knows no mutex.
+    if (GetFileAttributesW((gameDir() + L"plugins\\mt_plugin_PerformanceTown.dll").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        MT_LOG("performance: Performance Town is installed and does this -- the built-in copy stays off");
+        return 0;
+    }
+#endif
     // renamed 12-18: the old dll loads first (alphabetical) and would patch the same code twice
     if (HMODULE m = GetModuleHandleW(L"mt_plugin_Performance.dll")) {
         wchar_t p[MAX_PATH] = {}; GetModuleFileNameW(m, p, MAX_PATH);
@@ -1813,6 +1861,7 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     if (autoTarget) target = autoFps(0);
     if (target < 10) target = 10;
     benchMode = iniInt(INI, L"Performance", L"Bench", 0) != 0;
+    openJoin = iniInt(INI, L"Performance", L"OpenJoin", 1) != 0;
     leanWorld = iniInt(INI, L"Performance", L"LeanWorld", 1) != 0;
     slowWidgets = iniInt(INI, L"Performance", L"SlowWidgets", 1) != 0;
     slowMarkers = iniInt(INI, L"Performance", L"SlowMarkers", 1) != 0;
@@ -1848,6 +1897,8 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
             if (eq != std::wstring::npos && eq > 0) cvItems.push_back({item.substr(0, eq), (float)_wtof(item.c_str() + eq + 1), 0, {}});
         }
         if (!cvItems.empty()) MT_LOG("cvar bench armed: %zu variables", cvItems.size());
+        // cargo Fill Up (12-25): fewer fit probes a frame (60 froze a big ship), unloading paced; confirmed in game
+        iniSet(INI, L"Performance", L"StartCvars", L"mh.delivery.fillLoadIntervalSeconds=0.1;mh.delivery.fillLoadCountProbesPerFrame=20");
         std::wstring sc = iniGet(INI, L"Performance", L"StartCvars");
         for (size_t at2 = 0; at2 < sc.size();) {
             size_t semi = sc.find(L';', at2); if (semi == std::wstring::npos) semi = sc.size();
@@ -1884,7 +1935,7 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
         steps.insert(steps.end(), std::begin(rest), std::end(rest));
     }
     for (auto& s : steps) knobs[s.key] = {};
-    if (iniInt(INI, L"Performance", L"Lighting", 1)) {
+    if (iniInt(INI, L"Performance", L"Lighting", 0)) {
         int gi = iniInt(INI, L"Performance", L"GI", 2);  // r.DynamicGlobalIlluminationMethod: 0 none, 1 Lumen, 2 screen space
         lean = {{L"r.DynamicGlobalIlluminationMethod", (float)gi}, {L"r.ReflectionMethod", 2}};   // shadows left to the game (12-18)
     }
@@ -1909,3 +1960,4 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     CloseHandle(CreateThread(nullptr, 0, run, nullptr, 0, nullptr));
     return 0;
 }
+}  // namespace perftown
