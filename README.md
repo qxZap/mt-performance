@@ -32,7 +32,7 @@ City fps on Jeju over the fortnight of work (same save, same spot): 36-50 -> ~96
 | `MinimapHalfRate` | 0 | the minimap's map icons update every other frame | +1.8% |
 | `EngineParallel` | 1 | the engine's own batched ticks and parallel animation update | +2-4% |
 | `CargoSeconds` | 0.5 | loaded cargo updates twice a second instead of every frame | 100 containers on a ship: 41 -> 74 fps |
-| `CargoPlaceSkip` | 1 | loading a container no longer re-places, re-attaches and rebuilds the physics of every container already loaded; only the new one is placed | the long freezes while filling a ship are gone (330 containers: 45-50 fps) |
+| `CargoPlaceSkip` | 1 | loading a container no longer re-places, re-attaches and rebuilds the physics of every container already loaded; only the new one is placed | the long freezes while filling a ship are gone; filling 330 still slows down towards the end |
 | `CargoFillMs` | 4 | the Fill Up menu's "how many fit" check may use 4 ms of a frame, instead of a fixed number of tries (0 = the game's way) | |
 | `CargoStackSkip` | 1 | stacking the next container starts where the last one ended, with the same result | no gain on the ship we measured |
 | `StartCvars` | see below | game settings applied once a world has loaded: `name=value;name=value` | |
