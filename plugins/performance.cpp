@@ -1,8 +1,8 @@
 ﻿// Performance Town -- a frame-rate governor, as plugins\mt_plugin_PerformanceTown.dll (was mt_plugin_Performance.dll until 12-18).
 //
 // Measures the game-thread frame rate and, when it stays under TargetFPS, steps render settings
-// down one at a time: screen percentage first (TSR upscales it back), then shadows, view distance,
-// foliage, volumetric fog, reflections. When the target has held for a while it steps one back up;
+// down one at a time: screen percentage first (TSR upscales it back), then
+// foliage, grass, volumetric fog, reflections. When the target has held for a while it steps one back up;
 // a step up that has to be undone within 10 s doubles the wait before the next try (hysteresis).
 // Only r.* / foliage.* / grass.* render variables: nothing a server checks, no game data.
 //
@@ -831,7 +831,7 @@ static void census() {
 // Wheels are left alone: they hold the car on its springs. What this turned off goes back on when the car gets a
 // driver, and all of it when Ctrl+<Hotkey> switches the plugin off -- only what this itself turned off.
 // The object scan runs on the plugin thread every 5 s; the game thread only flips what changed, once a second.
-enum { K_NONE, K_VEH, K_MIRROR, K_ENGINE, K_DESPAWN, K_WHEEL, K_WIDGET, K_MARKER, K_OTHER, K_FARACTOR, K_SKEL, K_CARMOD, K_HALF, K_CARGO, K_PANEL };  // K_OTHER: any other component of a car
+enum { K_NONE, K_VEH, K_MIRROR, K_ENGINE, K_DESPAWN, K_WHEEL, K_WIDGET, K_MARKER, K_OTHER, K_FARACTOR, K_SKEL, K_CARMOD, K_HALF, K_CARGO, K_PANEL, K_WIPER };  // K_OTHER: any other component of a car
 // Slowed, not switched off (bench round 3, 2026-11-10): 3D widgets 4 times a second (+6.5%), map markers and spawners
 // once a second (+4.3%), except on a player's own vehicle or character. [Performance] SlowWidgets, SlowMarkers.
 struct LSlow { uintptr_t o; int idx; bool actor; uint8_t kind; uintptr_t owner; };
@@ -910,6 +910,9 @@ struct LVeh { uintptr_t v; int idx; std::vector<LComp> comps; };
 static std::mutex leanLock;
 static std::vector<LVeh> leanVehs;
 static bool leanWorld = true, parkedEngines = true, leanMirrors = true, slowDespawn = true;
+// Wipers (2026-12-26): every car in the world ticks its wipers every frame, dry and parked: 1.1-1.25 ms of a 12.8 ms frame on
+// the unmodded map (411 of them, gt2.py + WCOST). Off on an empty car beyond 30 m (not mid-sweep as you get out) and on an AI car beyond 100 m.
+static bool leanWipers = true;
 // [Performance] ParkedWheels: 0 never, 1 parked cars beyond ParkedWheelsMeters (default: out of sight, so nobody sees
 // one sit low), 2 every parked car (the bench's +5.5%, but a car near you can look sunk). WheelsSinkCm: how far a
 // frozen car may drop before it gets its wheels back for good.
@@ -923,20 +926,41 @@ static std::unordered_map<uintptr_t, float> leanInterval;  // despawn timers slo
 static uintptr_t fVel, fSetIv, fGetIv;
 static int oVelRet = -1, oSetIv = -1, oGetIv = -1;
 
+static uintptr_t cCapP;
+static bool leanFns() {   // the scan thread, before its first list: ~10 lookups on the game thread were a 60 ms frame
+    static bool done;
+    if (done) return true;
+    fSetIv = api->find_object("Function", "SetComponentTickInterval", "ActorComponent");
+    fGetIv = api->find_object("Function", "GetComponentTickInterval", "ActorComponent");
+    fVel = api->find_object("Function", "GetVelocity", "Actor");
+    if (!fVel || !fSetIv || !fGetIv) { MT_LOG("lean world: engine functions not found -- off"); leanWorld = false; return false; }
+    oVelRet = off(fVel, "ReturnValue"); oSetIv = off(fSetIv, "TickInterval"); oGetIv = off(fGetIv, "ReturnValue");
+    fLoc = api->find_object("Function", "K2_GetActorLocation", "Actor");
+    fRoot = api->find_object("Function", "K2_GetRootComponent", "Actor");
+    fSleep = api->find_object("Function", "PutAllRigidBodiesToSleep", "PrimitiveComponent");
+    cPrim = api->find_object("Class", "PrimitiveComponent", "/Script/Engine");
+    cCapP = api->find_object("Class", "SceneCaptureComponent2D", "/Script/Engine");
+    if (fLoc) oLocRet = off(fLoc, "ReturnValue");
+    if (fRoot) oRootRet = off(fRoot, "ReturnValue");
+    intervalFnsReady();
+    return done = true;
+}
 static void leanScan() {
+    leanWipers = iniInt(INI, L"Performance", L"Wipers", 1) != 0;  // read every scan (5 s): switch it with the game running
     static uintptr_t cVehL = api->find_object("Class", "MTVehicle", "/Script/MotorTown");
     static uintptr_t cMir = api->find_object("Class", "MTMirrorComponent", "/Script/MotorTown");
     static uintptr_t cCap = api->find_object("Class", "SceneCaptureComponent2D", "/Script/Engine");
     static uintptr_t cEng = api->find_object("Class", "MTEngineComponent", "/Script/MotorTown");
     static uintptr_t cBox = api->find_object("Class", "MHTransmissionComponent", "/Script/MotorTown");
     static uintptr_t cDes = api->find_object("Class", "MTWorldVehicleDespawnComponent", "/Script/MotorTown");
+    static uintptr_t cWip = api->find_object("Class", "MTVehicleWiperComponent", "/Script/MotorTown");
     static uintptr_t cWhl = api->find_object("Class", "MHWheelComponent", "/Script/MotorTown");
     static uintptr_t cWid = api->find_object("Class", "WidgetComponent", "/Script/UMG");
     static uintptr_t cSkel = api->find_object("Class", "SkeletalMeshComponent", "/Script/Engine");
     static uintptr_t cChar = api->find_object("Class", "Character", "/Script/Engine");
     static bool toldSkel;
     if (animOn && (!cSkel || !cChar) && !toldSkel) { toldSkel = true; MT_LOG("lean world: SkeletalMeshComponent/Character not found -- AnimDistance skipped"); }
-    if (!cVehL || !tickFnsReady()) return;
+    if (!cVehL || !tickFnsReady() || !leanFns()) return;
     static std::unordered_map<uintptr_t, uint8_t> kind;
     static int scans;
     if (++scans % 60 == 0) kind.clear();  // a freed class's address could come back as another class
@@ -947,6 +971,7 @@ static void leanScan() {
         if (api->is_a(c, cVehL)) r = K_VEH;
         else if ((cMir && api->is_a(c, cMir)) || (cCap && api->is_a(c, cCap))) r = K_MIRROR;
         else if ((cEng && api->is_a(c, cEng)) || (cBox && api->is_a(c, cBox))) r = K_ENGINE;
+        else if (cWip && api->is_a(c, cWip)) r = K_WIPER;
         else if (cDes && api->is_a(c, cDes)) r = K_DESPAWN;
         else if (cWhl && api->is_a(c, cWhl)) r = K_WHEEL;
         else if (animOn && cSkel && cChar && api->is_a(c, cSkel)) r = K_SKEL;
@@ -1111,27 +1136,27 @@ static void leanRestore() {
     for (auto& [k, w] : vwatch) w.frozen = false;  // their wheels are back on; a stale z0 would read as "sank"
     MT_LOG("lean world off: %d put back", n);
 }
+// One look at everything a second, in slices of at most LEAN_SLICE_MS a frame (2026-12-26: whole passes 4 times a second were
+// 8-13 ms frames, 782 of them in a 29-minute drive). leanStage: 0 cars, 1 far list, 2 slow list, 3 done until the next
+// second; leanIdx is the next entry. A new scan's list may shift under the cursor: what that skips is seen next second.
+static const double LEAN_SLICE_MS = 1.0;
+static int leanStage = 3;
+static size_t leanIdx;
+static DWORD leanCycleAt;
+static double msSince(const LARGE_INTEGER& t) { LARGE_INTEGER n; QueryPerformanceCounter(&n); return 1000.0 * (n.QuadPart - t.QuadPart) / freq.QuadPart; }
 static void leanPass() {
-    if (!tickFnsReady()) return;
-    if (!fVel) {
-        fVel = api->find_object("Function", "GetVelocity", "Actor");
-        fSetIv = api->find_object("Function", "SetComponentTickInterval", "ActorComponent");
-        fGetIv = api->find_object("Function", "GetComponentTickInterval", "ActorComponent");
-        if (!fVel || !fSetIv || !fGetIv) { MT_LOG("lean world: engine functions not found -- off"); leanWorld = false; return; }
-        oVelRet = off(fVel, "ReturnValue"); oSetIv = off(fSetIv, "TickInterval"); oGetIv = off(fGetIv, "ReturnValue");
-        fLoc = api->find_object("Function", "K2_GetActorLocation", "Actor");
-        fRoot = api->find_object("Function", "K2_GetRootComponent", "Actor");
-        fSleep = api->find_object("Function", "PutAllRigidBodiesToSleep", "PrimitiveComponent");
-        cPrim = api->find_object("Class", "PrimitiveComponent", "/Script/Engine");
-        if (fLoc) oLocRet = off(fLoc, "ReturnValue");
-        if (fRoot) oRootRet = off(fRoot, "ReturnValue");
+    LARGE_INTEGER t0; QueryPerformanceCounter(&t0);
+    std::unique_lock<std::mutex> g(leanLock, std::try_to_lock);
+    if (!g.owns_lock() || leanVehs.empty() && leanFarList.empty() && leanSlowList.empty()) return;   // busy, or before the first scan
+    if (leanStage == 3) {
+        if (GetTickCount() - leanCycleAt < 1000) return;
+        leanCycleAt = GetTickCount(); leanStage = 0; leanIdx = 0;
     }
-    std::lock_guard<std::mutex> g(leanLock);
+    auto spent = [&] { return msSince(t0) >= LEAN_SLICE_MS; };
     int offNow = 0, onNow = 0, slowed = 0, cars = 0, mirN = 0;
-    static uintptr_t cCapP = api->find_object("Class", "SceneCaptureComponent2D", "/Script/Engine");
     double me[3] = {0, 0, 0};
     bool haveMe = false;
-    if (((leanFlags & LEAN_FAR) || ((leanFlags & LEAN_WHEELS) && wheelsScope == 1)) && fLoc && oLocRet >= 0) {
+    if (leanStage == 0 && ((leanFlags & LEAN_FAR) || ((leanFlags & LEAN_WHEELS) && wheelsScope == 1)) && fLoc && oLocRet >= 0) {
         static int oPawnL = -2;
         if (oPawnL == -2) { uintptr_t cCtl = api->find_object("Class", "Controller", "/Script/Engine"); oPawnL = cCtl ? off(cCtl, "Pawn") : -1; }
         uintptr_t pawn = pc && oPawnL >= 0 ? get<uintptr_t>(pc + oPawnL) : 0;
@@ -1142,18 +1167,16 @@ static void leanPass() {
             haveMe = true;
         }
     }
-    // a quarter of the cars per pass (4 passes a second): every car once a second, and the game thread never pays for
-    // all ~650 velocity and position reads in one frame (2026-11-10: 8-11 ms passes, 232 of them in 8 minutes)
-    static unsigned phase;
-    phase++;
-    for (auto& v : leanVehs) {
+    // whether a car stands still matters only to the settings for parked cars, all off by default
+    const bool needParked = parkedEngines || (leanFlags & (LEAN_WHEELS | LEAN_ACTOR | LEAN_FAR));
+    if (leanStage == 0) {
+      while (leanIdx < leanVehs.size() && !spent() && offNow + onNow < 300) {
+        auto& v = leanVehs[leanIdx++];
         if (!alive(v.v, v.idx)) continue;
-        cars++;
-        if (((size_t)(&v - leanVehs.data()) & 3) != (phase & 3)) continue;
         uintptr_t ctrl = get<uintptr_t>(v.v + oCtrl);
         bool player = ctrl && api->is_a(classOf(ctrl), cPC);
         bool parked = false;
-        if (!ctrl) {
+        if (!ctrl && needParked) {
             unsigned char p[32] = {0};
             api->process_event(v.v, fVel, p);
             double* vel = (double*)(p + oVelRet);
@@ -1203,6 +1226,16 @@ static void leanPass() {
             }
             if (!wheelsOff) w.frozen = false;
         }
+        int wipState = -1;
+        auto wiperOff = [&]() -> bool {   // asked at most once a car
+            if (wipState < 0) {
+                static int oPS = off(cPawn, "PlayerState");
+                double a[3], b[3];
+                if (player || (oPS >= 0 && get<uintptr_t>(v.v + oPS))) wipState = 0;   // ours, or a remote player's
+                else wipState = playerLoc(a) && locOf(v.v, b) && (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) > (ctrl ? 1e8 : 9e6);
+            }
+            return wipState == 1;
+        };
         for (auto& c : v.comps) {
             if (!alive(c.o, c.idx)) continue;
             if (c.kind == K_DESPAWN) {
@@ -1230,7 +1263,7 @@ static void leanPass() {
                     setTickInterval(c.o, false, it->second.iv); leanSlowed.erase(it); ownMirs.erase(c.o); mirN++;
                 } else if (!want && mine) ownMirs.erase(c.o);
             }
-            bool wantOff = isFar || (c.kind == K_MIRROR ? leanMirrors && !player : c.kind == K_WHEEL ? wheelsOff : c.kind == K_OTHER ? false : engineOff);
+            bool wantOff = isFar || (c.kind == K_MIRROR ? leanMirrors && !player : c.kind == K_WHEEL ? wheelsOff : c.kind == K_WIPER ? leanWipers && wiperOff() : c.kind == K_OTHER ? false : engineOff);
             bool ours = leanOff.count(c.o) != 0;
             if (offNow + onNow >= 300) continue;  // the rest next pass: 2600 flips in one frame was a 400 ms hitch
             if (wantOff && !ours) {
@@ -1244,12 +1277,13 @@ static void leanPass() {
                 onNow++;
             }
         }
+      }
+      if (leanIdx >= leanVehs.size()) { leanStage = 1; leanIdx = 0; }
     }
     int slowedNow = 0;
-    static int farTurn;
     double meF[3];
-    (void)farTurn;
-    if (farLogic && intervalFnsReady() && playerLoc(meF)) {
+    if (leanStage == 1 && !(farLogic && intervalFnsReady() && playerLoc(meF))) { leanStage = 2; leanIdx = 0; }
+    if (leanStage == 1) {
         // positions of the far list's owners are kept 10 s: almost all of them never move
         static std::unordered_map<uintptr_t, std::pair<std::array<double, 3>, DWORD>> locCache;
         DWORD nowT = GetTickCount();
@@ -1258,10 +1292,8 @@ static void leanPass() {
         std::map<std::string, int> told;
         static int toldPasses;
         int farNow = 0;
-        for (size_t xi = 0; xi < leanFarList.size(); xi++) {
-            auto& x = leanFarList[xi];
-            if ((xi & 3) != (phase & 3)) continue;  // a quarter per pass, like the cars
-            if (offNow + onNow + slowedNow + farNow >= 300) break;
+        while (leanIdx < leanFarList.size() && !spent() && offNow + onNow + farNow < 300) {
+            auto& x = leanFarList[leanIdx++];
             if (!alive(x.o, x.idx) || !alive(x.owner, x.ownerIdx)) continue;
             auto f = farOf.find(x.owner);
             if (f == farOf.end()) {
@@ -1302,12 +1334,14 @@ static void leanPass() {
             MT_LOG("lean world: far logic slowed (%zu classes):%s", v.size(), line.c_str());
         }
         slowedNow += farNow;
+        if (leanIdx >= leanFarList.size()) { leanStage = 2; leanIdx = 0; }
     }
     static int oOwnerA = -2, oPSA = -1;
     if (oOwnerA == -2) { oOwnerA = off(cActorT, "Owner"); oPSA = off(cPawn, "PlayerState"); }
-    if (intervalFnsReady())
-        for (auto& x : leanSlowList) {
-            if (offNow + onNow + slowedNow >= 300) break;
+    if (leanStage == 2 && !intervalFnsReady()) leanStage = 3;
+    if (leanStage == 2) {
+        while (leanIdx < leanSlowList.size() && !spent() && offNow + onNow + slowedNow < 300) {
+            auto& x = leanSlowList[leanIdx++];
             if (!alive(x.o, x.idx)) continue;
             if (x.kind == K_PANEL) {   // collapse the panel's map (ESlateVisibility 1 = Collapsed)
                 static uintptr_t fSetVis = api->find_object("Function", "SetVisibility", "Widget");
@@ -1379,7 +1413,35 @@ static void leanPass() {
                 slowedNow++;
             }
         }
-    // ---- NearUnseenCars and AnimDistance ----
+        if (leanIdx >= leanSlowList.size()) leanStage = 3;
+    }
+    static int changed, cycOff, cycOn;
+    changed += offNow + onNow + slowedNow; cycOff += offNow; cycOn += onNow;
+    static int told;
+    if (leanStage == 3 && (told < 3 || changed >= 100)) {
+        told++;
+        MT_LOG("lean world: %d cars, %d ticks off (+%d now, %d back), %d widgets/markers slowed", (int)leanVehs.size(), (int)leanOff.size(), cycOff, cycOn,
+               (int)leanSlowed.size());
+    }
+    if (leanStage == 3) changed = cycOff = cycOn = 0;
+    // once a minute: what this costs the game thread
+    static double sum, worst; static int slices, cycles; static DWORD costAt = GetTickCount();
+    double ms = msSince(t0);
+    sum += ms; slices++; cycles += leanStage == 3; if (ms > worst) worst = ms;
+    if (GetTickCount() - costAt >= 60000) {
+        MT_LOG("lean world cost: %.1f ms a second in %d slices, longest %.1f ms; %d rounds over %zu cars, %zu far, %zu slowed things",
+               sum * 1000 / (GetTickCount() - costAt), slices, worst, cycles, leanVehs.size(), leanFarList.size(), leanSlowList.size());
+        sum = worst = 0; slices = cycles = 0; costAt = GetTickCount();
+    }
+}
+// NearUnseenCars and AnimDistance (both off by default): a quarter of their lists 4 times a second, as before 12-26
+static void leanSeen() {
+    if (!tickFnsReady()) return;
+    std::unique_lock<std::mutex> g(leanLock, std::try_to_lock);
+    if (!g.owns_lock()) return;
+    static unsigned phase;
+    phase++;
+    const int offNow = 0, onNow = 0, slowedNow = 0, mirN = 0;
     int unseenNow = 0, animNow = 0, animChg = 0;
     bool unseenActive = unseenOn && (leanFlags & LEAN_UNSEEN), animActive = animOn && (leanFlags & LEAN_ANIM);
     double meU[3];
@@ -1503,12 +1565,6 @@ static void leanPass() {
             MT_LOG("lean world 2: unseen cars %zu (%d ticks at 10/s, %d changed now), anim meshes %d slowed (%d tick off, %d already slower) of %zu (%d changed now), own mirror captures %d at %.0f Hz (%d now)",
                    unseenCars.size(), uT, unseenNow, aT, aOff, aSlow, leanAnimList.size(), animChg, mT, 1.0f / ownMirIv, mirN);
         }
-    }
-    static int told;
-    if (told < 3 || offNow + onNow >= 300 || slowedNow >= 100) {
-        told++;
-        MT_LOG("lean world: %d cars, %d ticks off (+%d now, %d back), %d widgets/markers slowed", cars, (int)leanOff.size(), offNow, onNow,
-               (int)leanSlowed.size());
     }
 }
 
@@ -1733,7 +1789,11 @@ static void tick(void*) {
     if (oPawnT == -2) { uintptr_t cCtl = api->find_object("Class", "Controller", "/Script/Engine"); oPawnT = cCtl ? off(cCtl, "Pawn") : -1; }
     uintptr_t meT = pc;
     bool inWorldT = (meT && pcIsCtl && oPawnT >= 0 && get<uintptr_t>(meT + oPawnT)) || (dedicated && meT && leanCars >= 1);
-    if (on && leanWorld && !leanPaused && inWorldT && GetTickCount() - leanAt >= 250) { leanAt = GetTickCount(); leanPass(); }
+    if (on && leanWorld && !leanPaused && inWorldT && GetTickCount() != leanAt) {   // the tick count moves every ~16 ms: at most one slice a frame
+        leanAt = GetTickCount(); leanPass();
+        static DWORD seenAt;
+        if ((unseenOn || animOn) && leanAt - seenAt >= 250) { seenAt = leanAt; leanSeen(); }
+    }
     // the hook drains queued work more than once a frame: count a frame only when world time moved
     struct { uintptr_t ctx; double ret; } t = {pc, 0};
     api->process_event(statics, fTime, &t);
@@ -1928,10 +1988,11 @@ extern "C" __declspec(dllexport) int PluginInit(const MtApi* a) {
     if (minSp < 100) steps.push_back({L"r.ScreenPercentage", (float)minSp});
     if (governor) {
         static const Step rest[] = {
+            // no r.ViewDistanceScale steps (12-27): one use left it "set by console", so the View Distance menu did nothing for
+            // the rest of the session (Cinematic kept High's 1.6 km of trees), and the frame is CPU-bound anyway
             // no shadow steps at all: shortened far shadows looked too buggy (12-17), the rest suspected of flicker (12-18)
-            {L"r.ViewDistanceScale", 0.6f}, {L"foliage.DensityScale", 0.4f}, {L"grass.densityScale", 0.3f},
-            {L"r.VolumetricFog.GridPixelSize", 16}, {L"r.SSR.Quality", 1},
-            {L"r.ViewDistanceScale", 0.45f}};
+            {L"foliage.DensityScale", 0.4f}, {L"grass.densityScale", 0.3f},
+            {L"r.VolumetricFog.GridPixelSize", 16}, {L"r.SSR.Quality", 1}};
         steps.insert(steps.end(), std::begin(rest), std::end(rest));
     }
     for (auto& s : steps) knobs[s.key] = {};

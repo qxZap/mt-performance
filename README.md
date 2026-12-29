@@ -17,7 +17,7 @@ City fps on Jeju over the fortnight of work (same save, same spot): 36-50 -> ~96
 
 | switch | default | what | measured on Jeju |
 |---|---|---|---|
-| `Governor` / `MinScreenPercentage` | 1 / 70 | below `TargetFPS` (0 = your monitor's refresh rate, at most 144) it lowers render resolution, then view distance, grass and fog, and raises them back when there is room; never shadows. Resolution never goes under `MinScreenPercentage`. `Governor=0` keeps view distance, grass and fog as you set them, but the resolution may still drop; add `MinScreenPercentage=100` to stop that too | |
+| `Governor` / `MinScreenPercentage` | 1 / 70 | below `TargetFPS` (0 = your monitor's refresh rate, at most 144) it lowers render resolution, then grass and fog, and raises them back when there is room; never shadows. Resolution never goes under `MinScreenPercentage`. The view distance is left to the game's own menu. `Governor=0` keeps grass and fog as you set them, but the resolution may still drop; add `MinScreenPercentage=100` to stop that too | |
 | `Lighting` | 0 | screen-space lighting and reflections instead of Lumen, if your graphics settings use Lumen; shadows stay the game's. Off by default: reflections then only show what is on screen, garages and tunnels can look different | not measured |
 | `LeanWorld` | 1 | master for the world savings below | |
 | `Mirrors` | 1 | mirror cameras off on cars nobody drives | +12% |

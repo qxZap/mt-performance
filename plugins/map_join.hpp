@@ -81,6 +81,16 @@ static bool fromAPlayer(uintptr_t pc) {                        // we are the hos
     if (gs && !marked(gs)) mark(gs);
     return true;
 }
+// A dedicated server marks itself as soon as its world stands, not at the first report: the game sends the config with a player's first
+// data and never looks at it again, so a mark written after that reached nobody (29 Dec 2026: no cell of ours was ever reported there).
+static void markServer(void*) {
+    static uintptr_t gs; static int ix = -1;
+    if (ix < 0 || api->object(ix) != gs) {
+        ix = -1;
+        for (int i = 0, n = api->num_objects(); i < n && ix < 0; i++) { const uintptr_t o = api->object(i); if (o && api->is_a(classOf(o), cState) && !isCDO(o)) { gs = o; ix = i; } }
+    }
+    if (ix >= 0 && !marked(gs)) mark(gs);
+}
 static int onOne(uintptr_t pc, uintptr_t, void* parms, void*) {
     if (sending || fromAPlayer(pc)) return 0;
     if (pc != player) { player = pc; held.clear(); island = false; }
